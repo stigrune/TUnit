@@ -1,0 +1,156 @@
+{
+  "timestamp": "2026-12-29T02:26:01.462Z",
+  "category": "Invocation",
+  "description": "Calling methods on mock objects with bounded history; time and allocation are reported per call",
+  "environment": {
+    "benchmarkDotNetVersion": "BenchmarkDotNet v0.16.0-preview.2, Linux Ubuntu 26.04.1 LTS (Resolute Raccoon)",
+    "sdk": ".NET SDK 11.0.101",
+    "host": ".NET 11.0.1 (11.0.1, 11.0.126.57004), X64 RyuJIT x86-64-v4"
+  },
+  "results": [
+    {
+      "Method": "'TUnit.Mocks (100 calls)'",
+      "InvocationCount": "256",
+      "Mean": "55.65 ns",
+      "Error": "18.309 ns",
+      "StdDev": "1.004 ns",
+      "Allocated": "101 B"
+    },
+    {
+      "Method": "'Imposter (100 calls)'",
+      "InvocationCount": "256",
+      "Mean": "15.47 ns",
+      "Error": "14.000 ns",
+      "StdDev": "0.767 ns",
+      "Allocated": "48 B"
+    },
+    {
+      "Method": "'Mockolate (100 calls)'",
+      "InvocationCount": "256",
+      "Mean": "16.20 ns",
+      "Error": "0.663 ns",
+      "StdDev": "0.036 ns",
+      "Allocated": "56 B"
+    },
+    {
+      "Method": "'Moq (100 calls)'",
+      "InvocationCount": "256",
+      "Mean": "308.25 ns",
+      "Error": "26.669 ns",
+      "StdDev": "1.462 ns",
+      "Allocated": "396 B"
+    },
+    {
+      "Method": "'NSubstitute (100 calls)'",
+      "InvocationCount": "256",
+      "Mean": "161.15 ns",
+      "Error": "17.408 ns",
+      "StdDev": "0.954 ns",
+      "Allocated": "365 B"
+    },
+    {
+      "Method": "'FakeItEasy (100 calls)'",
+      "InvocationCount": "256",
+      "Mean": "235.75 ns",
+      "Error": "53.065 ns",
+      "StdDev": "2.909 ns",
+      "Allocated": "981 B"
+    },
+    {
+      "Method": "TUnit.Mocks",
+      "InvocationCount": "16384",
+      "Mean": "72.31 ns",
+      "Error": "34.768 ns",
+      "StdDev": "1.906 ns",
+      "Allocated": "108 B"
+    },
+    {
+      "Method": "Imposter",
+      "InvocationCount": "16384",
+      "Mean": "21.45 ns",
+      "Error": "0.821 ns",
+      "StdDev": "0.045 ns",
+      "Allocated": "48 B"
+    },
+    {
+      "Method": "Mockolate",
+      "InvocationCount": "16384",
+      "Mean": "17.46 ns",
+      "Error": "14.587 ns",
+      "StdDev": "0.800 ns",
+      "Allocated": "56 B"
+    },
+    {
+      "Method": "Moq",
+      "InvocationCount": "16384",
+      "Mean": "198.11 ns",
+      "Error": "50.491 ns",
+      "StdDev": "2.768 ns",
+      "Allocated": "392 B"
+    },
+    {
+      "Method": "NSubstitute",
+      "InvocationCount": "16384",
+      "Mean": "149.34 ns",
+      "Error": "20.082 ns",
+      "StdDev": "1.101 ns",
+      "Allocated": "320 B"
+    },
+    {
+      "Method": "FakeItEasy",
+      "InvocationCount": "16384",
+      "Mean": "239.36 ns",
+      "Error": "104.380 ns",
+      "StdDev": "5.721 ns",
+      "Allocated": "992 B"
+    },
+    {
+      "Method": "'TUnit.Mocks (String)'",
+      "InvocationCount": "16384",
+      "Mean": "46.79 ns",
+      "Error": "12.433 ns",
+      "StdDev": "0.682 ns",
+      "Allocated": "98 B"
+    },
+    {
+      "Method": "'Imposter (String)'",
+      "InvocationCount": "16384",
+      "Mean": "20.51 ns",
+      "Error": "5.491 ns",
+      "StdDev": "0.301 ns",
+      "Allocated": "48 B"
+    },
+    {
+      "Method": "'Mockolate (String)'",
+      "InvocationCount": "16384",
+      "Mean": "18.50 ns",
+      "Error": "6.128 ns",
+      "StdDev": "0.336 ns",
+      "Allocated": "56 B"
+    },
+    {
+      "Method": "'Moq (String)'",
+      "InvocationCount": "16384",
+      "Mean": "95.06 ns",
+      "Error": "46.773 ns",
+      "StdDev": "2.564 ns",
+      "Allocated": "312 B"
+    },
+    {
+      "Method": "'NSubstitute (String)'",
+      "InvocationCount": "16384",
+      "Mean": "139.49 ns",
+      "Error": "33.903 ns",
+      "StdDev": "1.858 ns",
+      "Allocated": "344 B"
+    },
+    {
+      "Method": "'FakeItEasy (String)'",
+      "InvocationCount": "16384",
+      "Mean": "198.08 ns",
+      "Error": "59.082 ns",
+      "StdDev": "3.239 ns",
+      "Allocated": "832 B"
+    }
+  ]
+}

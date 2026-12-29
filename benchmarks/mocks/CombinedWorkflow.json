@@ -1,0 +1,66 @@
+{
+  "timestamp": "2026-12-29T02:26:01.462Z",
+  "category": "CombinedWorkflow",
+  "description": "Full workflow: create → setup → invoke → verify",
+  "environment": {
+    "benchmarkDotNetVersion": "BenchmarkDotNet v0.16.0-preview.2, Linux Ubuntu 26.04.1 LTS (Resolute Raccoon)",
+    "sdk": ".NET SDK 11.0.101",
+    "host": ".NET 11.0.1 (11.0.1, 11.0.126.57004), X64 RyuJIT x86-64-v4"
+  },
+  "results": [
+    {
+      "Method": "TUnit.Mocks",
+      "Mean": "758.1 ns",
+      "Error": "15.11 ns",
+      "StdDev": "20.17 ns",
+      "Gen0": "0.2260",
+      "Gen1": "0.0010",
+      "Allocated": "3.7 KB"
+    },
+    {
+      "Method": "Imposter",
+      "Mean": "544.4 ns",
+      "Error": "9.25 ns",
+      "StdDev": "9.09 ns",
+      "Gen0": "0.2108",
+      "Gen1": "0.0019",
+      "Allocated": "3.45 KB"
+    },
+    {
+      "Method": "Mockolate",
+      "Mean": "386.8 ns",
+      "Error": "7.11 ns",
+      "StdDev": "10.64 ns",
+      "Gen0": "0.1216",
+      "Gen1": "0.0005",
+      "Allocated": "1.99 KB"
+    },
+    {
+      "Method": "Moq",
+      "Mean": "56,276.0 ns",
+      "Error": "1,045.04 ns",
+      "StdDev": "1,962.83 ns",
+      "Gen0": "2.1973",
+      "Gen1": "2.1362",
+      "Allocated": "36.58 KB"
+    },
+    {
+      "Method": "NSubstitute",
+      "Mean": "9,666.5 ns",
+      "Error": "193.29 ns",
+      "StdDev": "535.60 ns",
+      "Gen0": "1.6174",
+      "Gen1": "0.0458",
+      "Allocated": "26.51 KB"
+    },
+    {
+      "Method": "FakeItEasy",
+      "Mean": "8,528.0 ns",
+      "Error": "73.53 ns",
+      "StdDev": "65.18 ns",
+      "Gen0": "1.5106",
+      "Gen1": "0.0305",
+      "Allocated": "24.8 KB"
+    }
+  ]
+}
