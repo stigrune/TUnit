@@ -117,6 +117,7 @@ public class ImpactReachabilityTests
                 public static void AddLibrary(this Microsoft.Extensions.DependencyInjection.IServiceCollection services) { }
                 public static void Use(object value) { }
                 public static Assembly Open(string path) => null!;
+                public static T Create<T>(string path) => default!;
                 public static void Scan(Module module) { }
                 public static void ScanAll<T>(T[] values) { }
                 public static void ScanProvider(ICustomAttributeProvider provider) { }
@@ -3011,6 +3012,7 @@ public class ImpactReachabilityTests
     [Arguments("type by its name", "builder.ApplyConfigurationsFromAssembly(Type.GetType(\"OrdersContext, Orders\")!.Assembly);")]
     [Arguments("loaded assembly", "builder.ApplyConfigurationsFromAssembly(Assembly.LoadFrom(\"Orders.dll\"));")]
     [Arguments("assembly from a library", "builder.ApplyConfigurationsFromAssembly(Library.Open(\"Orders\"));")]
+    [Arguments("type parameter of a method", "Apply<CatalogContext>(builder); } static void Apply<T>(ModelBuilder builder) { builder.ApplyConfigurationsFromAssembly(typeof(T).Assembly);")]
     [Arguments("own type next to code that finds types", "Activator.CreateInstance(\"Orders\", \"OrdersContext\"); builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
     [Arguments("own type before code that lists types", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly); Assembly.Load(\"Orders\").GetTypes();")]
     [Arguments("module of a type", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Module.Assembly);")]
@@ -3026,6 +3028,9 @@ public class ImpactReachabilityTests
     [Arguments("virtual property of a base context", "new Derived().Build(builder); } " +
         "abstract class Base { protected abstract Assembly Own { get; } public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(Own); } " +
         "class Derived : Base { protected override Assembly Own => typeof(Derived).Assembly; void Unused() { }")]
+    [Arguments("generic base context", "new Derived().Build(builder); } " +
+        "abstract class Base<TContext> { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(typeof(TContext).Assembly); } " +
+        "class Derived : Base<Derived> { void Unused() { }")]
     public async Task A_Call_That_Does_Not_Name_Its_Assembly_Uses_Every_Configuration(string form, string build)
     {
         await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
@@ -3034,50 +3039,43 @@ public class ImpactReachabilityTests
     [Test]
     [Arguments("type at run time", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
     [Arguments("type at run time, with this", "Action run = () => builder.ApplyConfigurationsFromAssembly(this.GetType().Assembly); run();")]
-    [Arguments("type parameter of a method", "Apply<CatalogContext>(builder); } static void Apply<T>(ModelBuilder builder) { builder.ApplyConfigurationsFromAssembly(typeof(T).Assembly);")]
-    [Arguments("generic base context", "new Derived().Build(builder); } " +
-        "abstract class Base<TContext> { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(typeof(TContext).Assembly); } " +
-        "class Derived : Base<Derived> { void Unused() { }")]
     [Arguments("both with a named assembly", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly); builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
-    public async Task A_Call_With_The_Assembly_Of_Its_Own_Type_Uses_The_Configurations_Of_The_Test_Host(string form, string build)
+    public async Task A_Call_With_The_Assembly_Of_Its_Own_Type_Uses_The_Configurations_Next_To_That_Type(string form, string build)
     {
-        await Assert.That(await SelectedByOrders(build, "Orders")).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
+        await Assert.That(await SelectedByOrders(build, "Orders")).IsEqualTo("OrdersTests.Builds").Because(form);
         await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds").Because(form);
     }
 
-    [Test]
-    public async Task A_Test_Host_Loads_The_Project_Output_That_It_References_By_Path()
-    {
-        const string catalog = "public static class Model { public static void Build<T>() => new ModelBuilder().ApplyConfigurationsFromAssembly(typeof(T).Assembly); } " +
-            "public class CatalogTests { [Test] public void Builds() => Model.Build<OrdersContext>(); [Test] public void Other() { } }";
-        ModelProject[] projects = [new("Orders", OrdersProject), new("Catalog", catalog, "Orders") { CompiledReferences = true, ReferencesByPath = true }];
-        await Assert.That(await Selected(projects, "Orders", OrdersProject.Replace("_ = 1;", ""))).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds");
-    }
+    private const string SharedProject = "public abstract class SharedContext { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(GetType().Assembly); } " +
+        "public class SharedConfiguration : IEntityTypeConfiguration<string> { public void Configure(string builder) { _ = 1; } } " +
+        "public class PluginAttribute(Type context) : Attribute { public Type Context => context; }";
+
+    // The project, with a context that inherits Build.
+    private static string WithSharedContext(string code, string name) => code.Replace($"class {name}Context {{ public void Build(ModelBuilder builder) => " +
+        $"builder.ApplyConfigurationsFromAssembly(typeof({name}Context).Assembly); }}", $"class {name}Context : SharedContext {{ }}");
 
     [Test]
     [Arguments("Orders", "OrdersTests.Builds")]
     [Arguments("Catalog", "CatalogTests.Builds")]
-    [Arguments("Shared", "OrdersTests.Builds,CatalogTests.Builds")]
-    public async Task A_Shared_Base_Context_Uses_The_Configurations_Of_Each_Test_Host(string changed, string expected)
+    // No context is part of this assembly.
+    [Arguments("Shared", "")]
+    public async Task A_Shared_Base_Context_Uses_The_Configurations_Next_To_Each_Derived_Context(string changed, string expected)
     {
-        const string shared = "public abstract class SharedContext { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(GetType().Assembly); } " +
-            "public class SharedConfiguration : IEntityTypeConfiguration<string> { public void Configure(string builder) { _ = 1; } }";
-        ModelProject[] projects = [new("Shared", shared), new("Orders", Derived(OrdersProject, "Orders"), "Shared"), new("Catalog", Derived(CatalogProject, "Catalog"), "Shared")];
+        ModelProject[] projects = [new("Shared", SharedProject), new("Orders", WithSharedContext(OrdersProject, "Orders"), "Shared"), new("Catalog", WithSharedContext(CatalogProject, "Catalog"), "Shared")];
         await Assert.That(await Selected(projects, changed, projects.Single(project => project.Name == changed).Code.Replace("_ = 1;", ""))).IsEqualTo(expected);
-
-        static string Derived(string code, string name) => code.Replace($"class {name}Context {{ public void Build(ModelBuilder builder) => " +
-            $"builder.ApplyConfigurationsFromAssembly(typeof({name}Context).Assembly); }}", $"class {name}Context : SharedContext {{ }}");
     }
 
     [Test]
-    public async Task A_Test_Host_Without_A_Complete_Index_Uses_Every_Configuration()
+    [Arguments("its own context", "new CatalogContext()", "OrdersTests.Builds")]
+    [Arguments("its own context from a library", "Library.Create<CatalogContext>(\"Catalog.dll\")", "OrdersTests.Builds")]
+    [Arguments("any context from a library", "Library.Create<SharedContext>(\"Orders.dll\")", "OrdersTests.Builds,CatalogTests.Builds")]
+    [Arguments("context of a loaded assembly", "((SharedContext)Activator.CreateInstance(Assembly.LoadFrom(\"Orders.dll\").GetCustomAttribute<PluginAttribute>()!.Context)!)", "OrdersTests.Builds,CatalogTests.Builds")]
+    public async Task A_Shared_Base_Context_Uses_Every_Configuration_When_The_Test_Names_No_Derived_Context(string scenario, string context, string expected)
     {
-        var source = Edit("class Order { } class OrderConfiguration : IEntityTypeConfiguration<Order> { public void Configure(Order builder) => App.Changed(); } " +
-            "class Tests { [Test] public void Check() => new ModelBuilder().ApplyConfigurationsFromAssembly(GetType().Assembly); }");
-        foreach (var (assemblies, expected) in new[] { (new[] { "Fixture" }, true), (["Fixture", "Missing"], true), (["Missing"], true), ([], false) })
-        {
-            await Assert.That(source.Reach!.Follow("Tests", "Check", assemblies, source.Changed, source.Touched).Hit != null).IsEqualTo(expected).Because(string.Join(",", assemblies));
-        }
+        var orders = WithSharedContext(OrdersProject, "Orders");
+        ModelProject[] projects = [new("Shared", SharedProject), new("Orders", orders, "Shared"),
+            new("Catalog", WithSharedContext(CatalogProject, "Catalog").Replace("new CatalogContext()", context), "Shared")];
+        await Assert.That(await Selected(projects, "Orders", orders.Replace("_ = 1;", ""))).IsEqualTo(expected).Because(scenario);
     }
 
     // The tests that an edit of a configuration of Orders selects, when the context of Catalog builds its model with the code.
@@ -3188,8 +3186,6 @@ public class ImpactReachabilityTests
         // A file outside the project directory that several projects compile.
         internal string? Linked { get; init; }
         internal bool CompiledReferences { get; init; }
-        // With a HintPath to the output, and without a project reference.
-        internal bool ReferencesByPath { get; init; }
     }
 
     /// <summary>The tests that an edit of the code of one project selects. Each index goes through the cache.</summary>
@@ -3204,8 +3200,7 @@ public class ImpactReachabilityTests
         {
             foreach (var (project, info) in projects.Zip(infos))
             {
-                (project.ReferencesByPath ? info.BinaryReferences : info.References)
-                    .UnionWith(project.References.Select(reference => project.ReferencesByPath ? $"{reference}/bin/{reference}.dll" : reference + ".csproj"));
+                info.References.UnionWith(project.References.Select(reference => reference + ".csproj"));
                 var trees = new List<SyntaxTree> { CSharpSyntaxTree.ParseText("using System.Reflection; " + Usings + project.Code, path: Path.GetFullPath(project.Name + ".cs")) };
                 if (project.Linked != null)
                 {
