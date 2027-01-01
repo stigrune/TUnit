@@ -84,6 +84,9 @@ internal sealed class Reachability
         // The member that makes MVC or Razor find controllers, pages and components in the assemblies of the test host.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string? FindsMvcTypes { get; set; }
+        // The member that makes Entity Framework find the migrations and model snapshots in the assemblies of the test host.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? FindsMigrations { get; set; }
         // Called methods that another type declares than the one the call looks in first: a base type, an extension class or a using static
         // directive. By name, with the types whose members and bases the call looks in, or AnyType when it can look anywhere. Such a call
         // can have bound to a method that the edit took away.
@@ -160,17 +163,18 @@ internal sealed class Reachability
         internal Dictionary<string, bool> KeepsTypes { get; } = new(StringComparer.Ordinal);
         // Whether the edit added or removed a type or a member that the other sets do not record.
         internal bool AddsOrRemoves { get; set; }
-        // Whether a type can have stopped being one that MVC finds: it is gone, or its header changed or can name another base (#8321).
-        internal bool MayLoseMvcTypes { get; set; }
+        // Whether a type can have stopped being one that MVC or Entity Framework finds: it is gone, or its header changed or can name another base (#8321).
+        internal bool MayLoseFoundTypes { get; set; }
         // Changed, added or removed embedded .resx entries as "BaseName::Key" (#8193).
         internal HashSet<string> Resources { get; } = new(StringComparer.Ordinal);
     }
 
     /// <summary>Startup members run in every test host that loads the assembly: global hooks and module initializers.</summary>
     internal sealed record Part(Dictionary<string, Member> Members, Dictionary<string, Type> Types,
-        HashSet<string> Startup, HashSet<string> ModelConfigurations, HashSet<string> ModelConfigurationBases, HashSet<string>? MvcTypes = null)
+        HashSet<string> Startup, HashSet<string> ModelConfigurations, HashSet<string> ModelConfigurationBases, HashSet<string>? MvcTypes = null,
+        HashSet<string>? Migrations = null)
     {
-        internal Part() : this([], [], [], [], [], []) { }
+        internal Part() : this([], [], [], [], [], [], []) { }
 
         internal Member Member(string key)
         {
@@ -205,6 +209,8 @@ internal sealed class Reachability
     private readonly Dictionary<string, HashSet<string>> _modelConfigurations = new(StringComparer.OrdinalIgnoreCase);
     // For each type that MVC or Razor finds in an indexed assembly, the member that stands for what they do with it.
     private readonly Dictionary<string, HashSet<string>> _mvcTypes = new(StringComparer.OrdinalIgnoreCase);
+    // The migrations and model snapshots of every indexed assembly and their base types, also of those without any.
+    private readonly Dictionary<string, HashSet<string>> _migrations = new(StringComparer.OrdinalIgnoreCase);
     private Graph? _graph;
 
     internal void Merge(string assembly, Part part)
@@ -238,6 +244,7 @@ internal sealed class Reachability
             member.UsesFound |= source.UsesFound;
             member.ReadsAttributes |= source.ReadsAttributes;
             member.FindsMvcTypes ??= source.FindsMvcTypes;
+            member.FindsMigrations ??= source.FindsMigrations;
             foreach (var (method, types) in source.Fallbacks ?? [])
             {
                 member.AddFallback(method, types);
@@ -322,6 +329,12 @@ internal sealed class Reachability
         }
 
         mvcTypes.UnionWith(part.MvcTypes ?? []);
+        if (!_migrations.TryGetValue(assembly, out var migrations))
+        {
+            _migrations.Add(assembly, migrations = []);
+        }
+
+        migrations.UnionWith(part.Migrations ?? []);
     }
 
     /// <summary>
@@ -412,9 +425,11 @@ internal sealed class Reachability
     internal (string? Hit, string? Unknown) Follow(string type, string method, IReadOnlyCollection<string> assemblies, IReadOnlySet<string> changed,
         Touched? touched = null, IReadOnlyCollection<string>? hosts = null) =>
         (_graph ??= new Graph(_all, _modelConfigurations)).Follow(type, method, assemblies.SelectMany(a => _startup.GetValueOrDefault(a) ?? [])
-            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing,
-            // An assembly without an index can have any of them.
-            assemblies.All(_mvcTypes.ContainsKey) ? assemblies.SelectMany(a => _mvcTypes[a]) : null);
+            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing, Found(_mvcTypes, assemblies), Found(_migrations, assemblies));
+
+    // Null when one of the assemblies has no index, because it can have any of them.
+    private static IEnumerable<string>? Found(Dictionary<string, HashSet<string>> types, IReadOnlyCollection<string> assemblies) =>
+        assemblies.All(types.ContainsKey) ? assemblies.SelectMany(a => types[a]) : null;
 
     /// <summary>The key of a test host's own top-level statements, apart from the <c>Program::&lt;Main&gt;$</c> of other projects.</summary>
     internal static string EntryPointKey(string? assembly) => "<entry " + assembly + ">::<Main>$";
@@ -438,7 +453,8 @@ internal sealed class Reachability
     {
         private sealed record Node(string Key, int[] Calls, int[] Dispatches, int[] Creates, int[] Names, int[] Uses, string? Unknown, bool FindsMembers,
             bool FindsFields, bool InvokesMembers, int[] Attributes, (int Type, int[] Members)[] Registers, bool OnlyRegisters, string[] Eager, int[] Asks, bool Positional,
-            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, Dictionary<string, HashSet<string>>? Fallbacks);
+            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations,
+            Dictionary<string, HashSet<string>>? Fallbacks);
         private sealed record TypeNode(int[] Bases, int[] Members, int[] Tests, int[] Callbacks, int[] ValueTypes, (int Slot, int[] Members)[] Implements);
 
         private readonly Dictionary<string, int> _members = new(StringComparer.Ordinal);
@@ -501,7 +517,7 @@ internal sealed class Reachability
                     Types(member.Uses), member.Unknown, member.FindsMembers, member.FindsFields, member.InvokesMembers, Types(member.Attributes),
                     member.Registers.Select(pair => (Id(_types, pair.Key), Members(pair.Value))).ToArray(), member.OnlyRegisters && !member.Ordinary,
                     member.Eager?.ToArray() ?? [], Types(member.Asks ?? []), member.Positional, member.Resources?.ToArray() ?? [],
-                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.Fallbacks);
+                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations, member.Fallbacks);
                 Set(nodes, Id(_members, key), node);
             }
 
@@ -773,7 +789,7 @@ internal sealed class Reachability
         private string TypeName(int id) => _types.First(pair => pair.Value == id).Key;
 
         internal (string? Hit, string? Unknown) Follow(string testType, string method, IEnumerable<string> startup, IReadOnlySet<string> changed, Touched touched,
-            IEnumerable<string>? mvcTypes)
+            IEnumerable<string>? mvcTypes, IEnumerable<string>? migrations)
         {
             Touch(touched);
             _run++;
@@ -851,6 +867,7 @@ internal sealed class Reachability
             var readsAttributes = false;
             var foundAttributes = false;
             var foundMvcTypes = false;
+            var foundMigrations = false;
             while (_typeHit == null && _pending.TryPop(out var current))
             {
                 if (_nodes[current] is not { } node)
@@ -959,7 +976,7 @@ internal sealed class Reachability
                 if (node.FindsMvcTypes != null && !foundMvcTypes)
                 {
                     foundMvcTypes = true;
-                    if (mvcTypes == null || touched.MayLoseMvcTypes)
+                    if (mvcTypes == null || touched.MayLoseFoundTypes)
                     {
                         unknown ??= $"{node.Key}, which uses {node.FindsMvcTypes}";
                     }
@@ -967,6 +984,24 @@ internal sealed class Reachability
                     foreach (var key in mvcTypes ?? [])
                     {
                         Push(_members[key]);
+                    }
+                }
+
+                if (node.FindsMigrations != null && !foundMigrations)
+                {
+                    foundMigrations = true;
+                    if (migrations == null || touched.MayLoseFoundTypes)
+                    {
+                        unknown ??= $"{node.Key}, which uses {node.FindsMigrations}";
+                    }
+
+                    foreach (var key in migrations ?? [])
+                    {
+                        // A base type of a library has no index.
+                        if (_source.Types.ContainsKey(key))
+                        {
+                            Name(_types[key]);
+                        }
                     }
                 }
 
@@ -1662,6 +1697,12 @@ internal sealed class Reachability
                 part.ModelConfigurationBases.UnionWith(type.AllInterfaces.Where(ConfiguresEntity).Select(TypeKey));
             }
 
+            if (IsMigration(type))
+            {
+                // Base types from a compiled reference have no other link.
+                (part.Migrations ?? throw new InvalidOperationException("A part of the index lists its migrations.")).UnionWith(Bases(type).Select(TypeKey));
+            }
+
             if (ExtendsMvc(type))
             {
                 initializers.Unknown ??= "its own rules for the types that MVC finds";
@@ -1814,6 +1855,11 @@ internal sealed class Reachability
                 type.AllInterfaces.Any(contract => IsNamed(contract, "Microsoft.AspNetCore.Components.IComponent") ||
                     IsNamed(contract, "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelper") || IsNamed(contract, "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelperComponent"));
         }
+
+        // Entity Framework creates these when it runs or lists migrations.
+        private static bool IsMigration(INamedTypeSymbol type) => type is { TypeKind: TypeKind.Class, IsAbstract: false } &&
+            Bases(type).Any(current => IsNamed(current, "Microsoft.EntityFrameworkCore.Migrations.Migration") ||
+                IsNamed(current, "Microsoft.EntityFrameworkCore.Infrastructure.ModelSnapshot"));
 
         // Code of its own can make MVC find any type, or add controllers and actions to what it found.
         private static bool ExtendsMvc(INamedTypeSymbol type) =>
@@ -3984,6 +4030,16 @@ internal sealed class Reachability
                 owner == "System.Reflection.Module" && name is "GetType" or "GetTypes" or "FindTypes")
             {
                 member.ListsTypes ??= owner + "." + name;
+                return;
+            }
+
+            if (owner is "Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions" && (name.Contains("Migrat", StringComparison.Ordinal) || name == "HasPendingModelChanges") ||
+                owner is "Microsoft.EntityFrameworkCore.Migrations.IMigrator" or "Microsoft.EntityFrameworkCore.Migrations.IMigrationsAssembly" or
+                    "Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator" or "Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly" ||
+                // Only says where to find the migrations, but a library can run them on the context.
+                owner == "Microsoft.EntityFrameworkCore.Infrastructure.RelationalDbContextOptionsBuilder" && name == "MigrationsAssembly")
+            {
+                member.FindsMigrations ??= owner + "." + name;
                 return;
             }
 
