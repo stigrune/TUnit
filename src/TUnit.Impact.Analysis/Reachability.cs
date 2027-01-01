@@ -25,7 +25,7 @@ internal sealed class Reachability
         // Types that this code depends on in any way, such as the type of an expression or of a constant it reads.
         public HashSet<string> Uses { get; set; } = [];
         public string? Unknown { get; set; }
-        // Creates the Entity Framework configurations of an assembly that the call does not name, so of any assembly.
+        // Creates the Entity Framework configurations of an assembly that the call does not name, so of the test project or any of its references.
         public bool ConfiguresModel { get; set; }
         // The assemblies of other such calls, which name theirs with typeof(X).Assembly.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -425,7 +425,8 @@ internal sealed class Reachability
     internal (string? Hit, string? Unknown) Follow(string type, string method, IReadOnlyCollection<string> assemblies, IReadOnlySet<string> changed,
         Touched? touched = null, IReadOnlyCollection<string>? hosts = null) =>
         (_graph ??= new Graph(_all, _modelConfigurations)).Follow(type, method, assemblies.SelectMany(a => _startup.GetValueOrDefault(a) ?? [])
-            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing, Found(_mvcTypes, assemblies), Found(_migrations, assemblies));
+            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing, Found(_mvcTypes, assemblies), Found(_migrations, assemblies),
+            Found(_modelConfigurations, assemblies) ?? _modelConfigurations.Values.SelectMany(types => types));
 
     // Null when one of the assemblies has no index, because it can have any of them.
     private static IEnumerable<string>? Found(Dictionary<string, HashSet<string>> types, IReadOnlyCollection<string> assemblies) =>
@@ -453,7 +454,7 @@ internal sealed class Reachability
     {
         private sealed record Node(string Key, int[] Calls, int[] Dispatches, int[] Creates, int[] Names, int[] Uses, string? Unknown, bool FindsMembers,
             bool FindsFields, bool InvokesMembers, int[] Attributes, (int Type, int[] Members)[] Registers, bool OnlyRegisters, string[] Eager, int[] Asks, bool Positional,
-            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations,
+            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations, bool ConfiguresModel,
             Dictionary<string, HashSet<string>>? Fallbacks);
         private sealed record TypeNode(int[] Bases, int[] Members, int[] Tests, int[] Callbacks, int[] ValueTypes, (int Slot, int[] Members)[] Implements);
 
@@ -517,14 +518,15 @@ internal sealed class Reachability
                     Types(member.Uses), member.Unknown, member.FindsMembers, member.FindsFields, member.InvokesMembers, Types(member.Attributes),
                     member.Registers.Select(pair => (Id(_types, pair.Key), Members(pair.Value))).ToArray(), member.OnlyRegisters && !member.Ordinary,
                     member.Eager?.ToArray() ?? [], Types(member.Asks ?? []), member.Positional, member.Resources?.ToArray() ?? [],
-                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations, member.Fallbacks);
+                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations,
+                    // An assembly without an index can get its configurations from anywhere.
+                    member.ConfiguresModel || member.ConfiguresModelFrom?.All(modelConfigurations.ContainsKey) == false, member.Fallbacks);
                 Set(nodes, Id(_members, key), node);
             }
 
-            // An assembly without an index can get its configurations from anywhere. A base type of a library has no index.
+            // A base type of a library has no index.
             IEnumerable<string> ModelConfigurations(Member member) =>
-                (member.ConfiguresModel || member.ConfiguresModelFrom?.All(modelConfigurations.ContainsKey) == false ? modelConfigurations.Values.SelectMany(types => types)
-                    : member.ConfiguresModelFrom?.SelectMany(assembly => modelConfigurations[assembly]) ?? []).Where(source.Types.ContainsKey);
+                member.ConfiguresModelFrom?.SelectMany(assembly => modelConfigurations.GetValueOrDefault(assembly) ?? []).Where(source.Types.ContainsKey) ?? [];
 
             foreach (var (key, type) in source.Types)
             {
@@ -789,7 +791,7 @@ internal sealed class Reachability
         private string TypeName(int id) => _types.First(pair => pair.Value == id).Key;
 
         internal (string? Hit, string? Unknown) Follow(string testType, string method, IEnumerable<string> startup, IReadOnlySet<string> changed, Touched touched,
-            IEnumerable<string>? mvcTypes, IEnumerable<string>? migrations)
+            IEnumerable<string>? mvcTypes, IEnumerable<string>? migrations, IEnumerable<string> modelConfigurations)
         {
             Touch(touched);
             _run++;
@@ -868,6 +870,7 @@ internal sealed class Reachability
             var foundAttributes = false;
             var foundMvcTypes = false;
             var foundMigrations = false;
+            var configuredModel = false;
             while (_typeHit == null && _pending.TryPop(out var current))
             {
                 if (_nodes[current] is not { } node)
@@ -995,14 +998,13 @@ internal sealed class Reachability
                         unknown ??= $"{node.Key}, which uses {node.FindsMigrations}";
                     }
 
-                    foreach (var key in migrations ?? [])
-                    {
-                        // A base type of a library has no index.
-                        if (_source.Types.ContainsKey(key))
-                        {
-                            Name(_types[key]);
-                        }
-                    }
+                    NameIndexed(migrations ?? []);
+                }
+
+                if (node.ConfiguresModel && !configuredModel)
+                {
+                    configuredModel = true;
+                    NameIndexed(modelConfigurations);
                 }
 
                 if (node.ListsTypes != null)
@@ -1113,6 +1115,15 @@ internal sealed class Reachability
             {
                 _seen[member] = _run;
                 _pending.Push(member);
+            }
+        }
+
+        private void NameIndexed(IEnumerable<string> types)
+        {
+            // A base type of a library has no index.
+            foreach (var type in types.Where(_source.Types.ContainsKey))
+            {
+                Name(_types[type]);
             }
         }
 

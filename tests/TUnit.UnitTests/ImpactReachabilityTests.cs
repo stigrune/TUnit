@@ -3011,17 +3011,44 @@ public class ImpactReachabilityTests
     [Arguments("generic base context", "new Derived().Build(builder); } " +
         "abstract class Base<TContext> { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(typeof(TContext).Assembly); } " +
         "class Derived : Base<Derived> { void Unused() { }")]
-    public async Task A_Call_That_Does_Not_Name_Its_Assembly_Uses_Every_Configuration(string form, string build)
+    public async Task A_Call_That_Does_Not_Name_Its_Assembly_Uses_Every_Configuration_Of_The_Test_Host(string form, string build)
     {
-        await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
+        await Assert.That(await SelectedByOrders(build, "Orders")).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
+        await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds").Because(form);
+    }
+
+    [Test]
+    [Arguments("Orders", "OrdersTests.Builds")]
+    [Arguments("Catalog", "CatalogTests.Builds")]
+    [Arguments("Shared", "OrdersTests.Builds,CatalogTests.Builds")]
+    public async Task A_Shared_Base_Context_Uses_The_Configurations_Of_Each_Test_Host(string changed, string expected)
+    {
+        const string shared = "public abstract class SharedContext { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(GetType().Assembly); } " +
+            "public class SharedConfiguration : IEntityTypeConfiguration<string> { public void Configure(string builder) { _ = 1; } }";
+        ModelProject[] projects = [new("Shared", shared), new("Orders", Derived(OrdersProject, "Orders"), "Shared"), new("Catalog", Derived(CatalogProject, "Catalog"), "Shared")];
+        await Assert.That(await Selected(projects, changed, projects.Single(project => project.Name == changed).Code.Replace("_ = 1;", ""))).IsEqualTo(expected);
+
+        static string Derived(string code, string name) => code.Replace($"class {name}Context {{ public void Build(ModelBuilder builder) => " +
+            $"builder.ApplyConfigurationsFromAssembly(typeof({name}Context).Assembly); }}", $"class {name}Context : SharedContext {{ }}");
+    }
+
+    [Test]
+    public async Task A_Test_Host_Without_A_Complete_Index_Uses_Every_Configuration()
+    {
+        var source = Edit("class Order { } class OrderConfiguration : IEntityTypeConfiguration<Order> { public void Configure(Order builder) => App.Changed(); } " +
+            "class Tests { [Test] public void Check() => new ModelBuilder().ApplyConfigurationsFromAssembly(GetType().Assembly); }");
+        foreach (var (assemblies, expected) in new[] { (new[] { "Fixture" }, true), (["Fixture", "Missing"], true), (["Missing"], true), ([], false) })
+        {
+            await Assert.That(source.Reach!.Follow("Tests", "Check", assemblies, source.Changed, source.Touched).Hit != null).IsEqualTo(expected).Because(string.Join(",", assemblies));
+        }
     }
 
     // The tests that an edit of a configuration of Orders selects, when the context of Catalog builds its model with the code.
-    private static Task<string> SelectedByOrders(string build) => Selected(
+    private static Task<string> SelectedByOrders(string build, params string[] references) => Selected(
         [
             new("Orders", OrdersProject),
             new("Catalog", CatalogProject.Replace("Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly);",
-                "Build(ModelBuilder builder) { " + build + " }") + " public class Box<T> { }")
+                "Build(ModelBuilder builder) { " + build + " }") + " public class Box<T> { }", references)
         ], "Orders", OrdersProject.Replace("_ = 1;", ""));
 
     [Test]
