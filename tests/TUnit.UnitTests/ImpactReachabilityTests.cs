@@ -36,6 +36,7 @@ public class ImpactReachabilityTests
             {
                 public static void Migrate(this Infrastructure.DatabaseFacade database) { }
                 public static System.Threading.Tasks.Task MigrateAsync(this Infrastructure.DatabaseFacade database) => null!;
+                public static string[] GetAppliedMigrations(this Infrastructure.DatabaseFacade database) => [];
                 public static string[] GetMigrations(this Infrastructure.DatabaseFacade database) => [];
                 public static bool HasPendingModelChanges(this Infrastructure.DatabaseFacade database) => false;
                 public static void OpenConnection(this Infrastructure.DatabaseFacade database) { }
@@ -60,6 +61,7 @@ public class ImpactReachabilityTests
             public interface IMigrator { void Migrate(string? targetMigration = null); }
             public interface IMigrationsAssembly { System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations { get; } }
         }
+        namespace Microsoft.EntityFrameworkCore.Migrations.Design { public interface IMigrationsScaffolder { object ScaffoldMigration(string migrationName, string? rootNamespace); } }
         namespace Microsoft.Extensions.DependencyInjection
         {
             public interface IServiceCollection { }
@@ -1048,7 +1050,7 @@ public class ImpactReachabilityTests
     [Arguments("migration that reverts", "class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { } protected override void Down(MigrationBuilder migrationBuilder) => App.Changed(); }", "runs")]
     [Arguments("base class of a migration", "abstract class Root : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); } class Init : Root { }", "runs")]
     [Arguments("model snapshot", "class Snapshot : ModelSnapshot { protected override void BuildModel(ModelBuilder modelBuilder) => App.Changed(); }", "runs")]
-    [Arguments("class that cannot be created", "abstract class Root : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); }", "unaffected")]
+    [Arguments("base class for the migrations of a library", "public abstract class Root : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); }", "runs")]
     [Arguments("other class", "class Init { void Up(MigrationBuilder migrationBuilder) => App.Changed(); }", "unaffected")]
     public async Task Migrating_A_Database_Reaches_The_Migrations(string scenario, string type, string expected)
     {
@@ -1066,6 +1068,8 @@ public class ImpactReachabilityTests
     [Arguments("comparison with the model", "Library.Use(new DatabaseFacade().HasPendingModelChanges());", "runs")]
     [Arguments("service", "((IMigrator)null!).Migrate();", "runs")]
     [Arguments("service that lists", "Library.Use(((IMigrationsAssembly)null!).Migrations);", "runs")]
+    [Arguments("service that compares", "((Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder)null!).ScaffoldMigration(\"Next\", null);", "runs")]
+    [Arguments("history of the database", "Library.Use(new DatabaseFacade().GetAppliedMigrations());", "unaffected")]
     // A library can run them.
     [Arguments("named assembly", "Library.Use(new SqliteDbContextOptionsBuilder().MigrationsAssembly(\"Shop\"));", "runs")]
     [Arguments("assembly of a type", "Library.Use(new SqliteDbContextOptionsBuilder().MigrationsAssembly(typeof(Tests).Assembly));", "runs")]
@@ -3015,6 +3019,17 @@ public class ImpactReachabilityTests
     {
         await Assert.That(await SelectedByOrders(build, "Orders")).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
         await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds").Because(form);
+    }
+
+    [Test]
+    [Arguments("by name", "builder.ApplyConfigurationsFromAssembly(Assembly.Load(\"Orders\"));")]
+    [Arguments("by path", "builder.ApplyConfigurationsFromAssembly(Assembly.LoadFrom(\"Orders.dll\"));")]
+    [Arguments("by a context", "builder.ApplyConfigurationsFromAssembly(System.Runtime.Loader.AssemblyLoadContext.Default.LoadFromAssemblyPath(\"Orders.dll\"));")]
+    [Arguments("before the call", "Plugins.Load(); foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies()) builder.ApplyConfigurationsFromAssembly(assembly); } " +
+        "static class Plugins { public static void Load() => Assembly.Load(\"Orders\"); } void Unused() {")]
+    public async Task A_Model_Can_Use_The_Configurations_Of_An_Assembly_That_The_Code_Loads(string form, string build)
+    {
+        await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
     }
 
     [Test]

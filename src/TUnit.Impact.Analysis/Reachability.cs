@@ -30,6 +30,9 @@ internal sealed class Reachability
         // The assemblies of other such calls, which name theirs with typeof(X).Assembly.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public HashSet<string>? ConfiguresModelFrom { get; set; }
+        // Loads an assembly at run time, which need not be one of the references of the test project.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+        public bool LoadsAssemblies { get; set; }
         // Looks up members of a type it got at run time. The type belongs to some instance the test can create.
         public bool FindsMembers { get; set; }
         // Looks up fields of a type it got at run time (e.g. GetFields). Only affected when a live type's members changed.
@@ -257,6 +260,7 @@ internal sealed class Reachability
             member.Uses.UnionWith(source.Uses);
             member.Unknown ??= source.Unknown;
             member.ConfiguresModel |= source.ConfiguresModel;
+            member.LoadsAssemblies |= source.LoadsAssemblies;
             if (source.ConfiguresModelFrom != null)
             {
                 (member.ConfiguresModelFrom ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(source.ConfiguresModelFrom);
@@ -455,7 +459,7 @@ internal sealed class Reachability
         private sealed record Node(string Key, int[] Calls, int[] Dispatches, int[] Creates, int[] Names, int[] Uses, string? Unknown, bool FindsMembers,
             bool FindsFields, bool InvokesMembers, int[] Attributes, (int Type, int[] Members)[] Registers, bool OnlyRegisters, string[] Eager, int[] Asks, bool Positional,
             string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations, bool ConfiguresModel,
-            Dictionary<string, HashSet<string>>? Fallbacks);
+            bool LoadsAssemblies, Dictionary<string, HashSet<string>>? Fallbacks);
         private sealed record TypeNode(int[] Bases, int[] Members, int[] Tests, int[] Callbacks, int[] ValueTypes, (int Slot, int[] Members)[] Implements);
 
         private readonly Dictionary<string, int> _members = new(StringComparer.Ordinal);
@@ -463,6 +467,7 @@ internal sealed class Reachability
         // The manifest writes Type`1 where source keys write Type<T>.
         private readonly Dictionary<string, List<string>> _genericTypes = new(StringComparer.Ordinal);
         private readonly Part _source;
+        private readonly Dictionary<string, HashSet<string>> _modelConfigurations;
         private readonly Node?[] _nodes;
         private readonly TypeNode?[] _typeNodes;
         private readonly List<(int Type, int[] Members)>?[] _implementations;
@@ -507,6 +512,7 @@ internal sealed class Reachability
         internal Graph(Part source, Dictionary<string, HashSet<string>> modelConfigurations)
         {
             _source = source;
+            _modelConfigurations = modelConfigurations;
             var nodes = new List<Node?>();
             var typeNodes = new List<TypeNode?>();
             int[] Members(IEnumerable<string> keys) => keys.Select(key => Id(_members, key)).ToArray();
@@ -520,7 +526,7 @@ internal sealed class Reachability
                     member.Eager?.ToArray() ?? [], Types(member.Asks ?? []), member.Positional, member.Resources?.ToArray() ?? [],
                     member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations,
                     // An assembly without an index can get its configurations from anywhere.
-                    member.ConfiguresModel || member.ConfiguresModelFrom?.All(modelConfigurations.ContainsKey) == false, member.Fallbacks);
+                    member.ConfiguresModel || member.ConfiguresModelFrom?.All(modelConfigurations.ContainsKey) == false, member.LoadsAssemblies, member.Fallbacks);
                 Set(nodes, Id(_members, key), node);
             }
 
@@ -870,7 +876,10 @@ internal sealed class Reachability
             var foundAttributes = false;
             var foundMvcTypes = false;
             var foundMigrations = false;
+            var configuresModel = false;
             var configuredModel = false;
+            var loadsAssemblies = false;
+            var configuredAll = false;
             while (_typeHit == null && _pending.TryPop(out var current))
             {
                 if (_nodes[current] is not { } node)
@@ -1001,10 +1010,18 @@ internal sealed class Reachability
                     NameIndexed(migrations ?? []);
                 }
 
-                if (node.ConfiguresModel && !configuredModel)
+                configuresModel |= node.ConfiguresModel;
+                loadsAssemblies |= node.LoadsAssemblies;
+                if (configuresModel && !configuredModel)
                 {
                     configuredModel = true;
                     NameIndexed(modelConfigurations);
+                }
+
+                if (configuresModel && loadsAssemblies && !configuredAll)
+                {
+                    configuredAll = true;
+                    NameIndexed(_modelConfigurations.Values.SelectMany(types => types));
                 }
 
                 if (node.ListsTypes != null)
@@ -1867,8 +1884,8 @@ internal sealed class Reachability
                     IsNamed(contract, "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelper") || IsNamed(contract, "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelperComponent"));
         }
 
-        // Entity Framework creates these when it runs or lists migrations.
-        private static bool IsMigration(INamedTypeSymbol type) => type is { TypeKind: TypeKind.Class, IsAbstract: false } &&
+        // Entity Framework creates these when it runs or lists migrations. A compiled library can derive from an abstract one.
+        private static bool IsMigration(INamedTypeSymbol type) => type.TypeKind == TypeKind.Class &&
             Bases(type).Any(current => IsNamed(current, "Microsoft.EntityFrameworkCore.Migrations.Migration") ||
                 IsNamed(current, "Microsoft.EntityFrameworkCore.Infrastructure.ModelSnapshot"));
 
@@ -4037,6 +4054,8 @@ internal sealed class Reachability
                 return;
             }
 
+            member.LoadsAssemblies |= owner is "System.Reflection.Assembly" or "System.Runtime.Loader.AssemblyLoadContext" or "System.AppDomain" &&
+                symbol is IMethodSymbol && name.Contains("Load", StringComparison.Ordinal);
             if (owner == "System.Reflection.Assembly" && name is "GetType" or "GetTypes" or "GetExportedTypes" or "GetForwardedTypes" or "DefinedTypes" or "ExportedTypes" ||
                 owner == "System.Reflection.Module" && name is "GetType" or "GetTypes" or "FindTypes")
             {
@@ -4044,9 +4063,12 @@ internal sealed class Reachability
                 return;
             }
 
-            if (owner is "Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions" && (name.Contains("Migrat", StringComparison.Ordinal) || name == "HasPendingModelChanges") ||
+            if (owner is "Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions" && (name.Contains("Migrat", StringComparison.Ordinal) || name == "HasPendingModelChanges") &&
+                    // These only read the history table of the database.
+                    name is not ("GetAppliedMigrations" or "GetAppliedMigrationsAsync") ||
                 owner is "Microsoft.EntityFrameworkCore.Migrations.IMigrator" or "Microsoft.EntityFrameworkCore.Migrations.IMigrationsAssembly" or
-                    "Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator" or "Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly" ||
+                    "Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator" or "Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly" or
+                    "Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder" or "Microsoft.EntityFrameworkCore.Migrations.Design.MigrationsScaffolder" ||
                 // Only says where to find the migrations, but a library can run them on the context.
                 owner == "Microsoft.EntityFrameworkCore.Infrastructure.RelationalDbContextOptionsBuilder" && name == "MigrationsAssembly")
             {
