@@ -33,8 +33,11 @@ internal sealed class TestPlanner(ProjectInfo[] projects, ImpactConfig config, S
     {
         if (!_assemblies.TryGetValue(project.Path, out var assemblies))
         {
-            _assemblies[project.Path] = assemblies = _scope.Closure(project).Select(path => _projects.GetValueOrDefault(path))
-                .OfType<ProjectInfo>().SelectMany(p => p.Assemblies).ToArray();
+            var loaded = _scope.Closure(project).Select(path => _projects.GetValueOrDefault(path)).OfType<ProjectInfo>().ToArray();
+            // A HintPath can name the output of another project.
+            var binaries = loaded.SelectMany(p => p.BinaryReferences).Select(path => Path.GetFileNameWithoutExtension(path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            _assemblies[project.Path] = assemblies = loaded.SelectMany(p => p.Assemblies)
+                .Union(_projects.Values.SelectMany(p => p.Assemblies).Where(binaries.Contains), StringComparer.OrdinalIgnoreCase).ToArray();
         }
 
         var key = (project.Path, MethodKey(test));

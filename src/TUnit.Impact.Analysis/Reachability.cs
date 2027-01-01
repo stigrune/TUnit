@@ -25,14 +25,14 @@ internal sealed class Reachability
         // Types that this code depends on in any way, such as the type of an expression or of a constant it reads.
         public HashSet<string> Uses { get; set; } = [];
         public string? Unknown { get; set; }
-        // Creates the Entity Framework configurations of an assembly that the call does not name, so of the test project or any of its references.
+        // Creates the Entity Framework configurations of an assembly that the call does not name, so of any assembly.
         public bool ConfiguresModel { get; set; }
         // The assemblies of other such calls, which name theirs with typeof(X).Assembly.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public HashSet<string>? ConfiguresModelFrom { get; set; }
-        // Loads an assembly at run time, which need not be one of the references of the test project.
+        // Creates those of the assembly of its own type or of a type argument, which the test project or one of its references declares.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-        public bool LoadsAssemblies { get; set; }
+        public bool ConfiguresHostModel { get; set; }
         // Looks up members of a type it got at run time. The type belongs to some instance the test can create.
         public bool FindsMembers { get; set; }
         // Looks up fields of a type it got at run time (e.g. GetFields). Only affected when a live type's members changed.
@@ -90,6 +90,9 @@ internal sealed class Reachability
         // The member that makes Entity Framework find the migrations and model snapshots in the assemblies of the test host.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string? FindsMigrations { get; set; }
+        // The assemblies that the code names as the ones with the migrations.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public HashSet<string>? MigrationsFrom { get; set; }
         // Called methods that another type declares than the one the call looks in first: a base type, an extension class or a using static
         // directive. By name, with the types whose members and bases the call looks in, or AnyType when it can look anywhere. Such a call
         // can have bound to a method that the edit took away.
@@ -248,6 +251,11 @@ internal sealed class Reachability
             member.ReadsAttributes |= source.ReadsAttributes;
             member.FindsMvcTypes ??= source.FindsMvcTypes;
             member.FindsMigrations ??= source.FindsMigrations;
+            if (source.MigrationsFrom != null)
+            {
+                (member.MigrationsFrom ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(source.MigrationsFrom);
+            }
+
             foreach (var (method, types) in source.Fallbacks ?? [])
             {
                 member.AddFallback(method, types);
@@ -260,7 +268,7 @@ internal sealed class Reachability
             member.Uses.UnionWith(source.Uses);
             member.Unknown ??= source.Unknown;
             member.ConfiguresModel |= source.ConfiguresModel;
-            member.LoadsAssemblies |= source.LoadsAssemblies;
+            member.ConfiguresHostModel |= source.ConfiguresHostModel;
             if (source.ConfiguresModelFrom != null)
             {
                 (member.ConfiguresModelFrom ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(source.ConfiguresModelFrom);
@@ -352,7 +360,7 @@ internal sealed class Reachability
     /// <param name="changed">The types that changed.</param>
     internal bool MayBeModelConfiguration(TypeChanges.RemovedBase removed, IReadOnlySet<string> changed)
     {
-        if (!_all.Members.Values.Any(member => member.ConfiguresModel || member.ConfiguresModelFrom != null))
+        if (!_all.Members.Values.Any(member => member.ConfiguresModel || member.ConfiguresHostModel || member.ConfiguresModelFrom != null))
         {
             return false;
         }
@@ -429,8 +437,8 @@ internal sealed class Reachability
     internal (string? Hit, string? Unknown) Follow(string type, string method, IReadOnlyCollection<string> assemblies, IReadOnlySet<string> changed,
         Touched? touched = null, IReadOnlyCollection<string>? hosts = null) =>
         (_graph ??= new Graph(_all, _modelConfigurations)).Follow(type, method, assemblies.SelectMany(a => _startup.GetValueOrDefault(a) ?? [])
-            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing, Found(_mvcTypes, assemblies), Found(_migrations, assemblies),
-            Found(_modelConfigurations, assemblies) ?? _modelConfigurations.Values.SelectMany(types => types));
+            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing, assemblies, Found(_mvcTypes, assemblies), Found(_migrations, assemblies),
+            Found(_modelConfigurations, assemblies));
 
     // Null when one of the assemblies has no index, because it can have any of them.
     private static IEnumerable<string>? Found(Dictionary<string, HashSet<string>> types, IReadOnlyCollection<string> assemblies) =>
@@ -458,8 +466,8 @@ internal sealed class Reachability
     {
         private sealed record Node(string Key, int[] Calls, int[] Dispatches, int[] Creates, int[] Names, int[] Uses, string? Unknown, bool FindsMembers,
             bool FindsFields, bool InvokesMembers, int[] Attributes, (int Type, int[] Members)[] Registers, bool OnlyRegisters, string[] Eager, int[] Asks, bool Positional,
-            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations, bool ConfiguresModel,
-            bool LoadsAssemblies, Dictionary<string, HashSet<string>>? Fallbacks);
+            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations, string[] MigrationsFrom,
+            bool ConfiguresHostModel, Dictionary<string, HashSet<string>>? Fallbacks);
         private sealed record TypeNode(int[] Bases, int[] Members, int[] Tests, int[] Callbacks, int[] ValueTypes, (int Slot, int[] Members)[] Implements);
 
         private readonly Dictionary<string, int> _members = new(StringComparer.Ordinal);
@@ -524,15 +532,15 @@ internal sealed class Reachability
                     Types(member.Uses), member.Unknown, member.FindsMembers, member.FindsFields, member.InvokesMembers, Types(member.Attributes),
                     member.Registers.Select(pair => (Id(_types, pair.Key), Members(pair.Value))).ToArray(), member.OnlyRegisters && !member.Ordinary,
                     member.Eager?.ToArray() ?? [], Types(member.Asks ?? []), member.Positional, member.Resources?.ToArray() ?? [],
-                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations,
-                    // An assembly without an index can get its configurations from anywhere.
-                    member.ConfiguresModel || member.ConfiguresModelFrom?.All(modelConfigurations.ContainsKey) == false, member.LoadsAssemblies, member.Fallbacks);
+                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations, member.MigrationsFrom?.ToArray() ?? [],
+                    member.ConfiguresHostModel, member.Fallbacks);
                 Set(nodes, Id(_members, key), node);
             }
 
-            // A base type of a library has no index.
+            // An assembly without an index can get its configurations from anywhere. A base type of a library has no index.
             IEnumerable<string> ModelConfigurations(Member member) =>
-                member.ConfiguresModelFrom?.SelectMany(assembly => modelConfigurations.GetValueOrDefault(assembly) ?? []).Where(source.Types.ContainsKey) ?? [];
+                (member.ConfiguresModel || member.ConfiguresModelFrom?.All(modelConfigurations.ContainsKey) == false ? modelConfigurations.Values.SelectMany(types => types)
+                    : member.ConfiguresModelFrom?.SelectMany(assembly => modelConfigurations[assembly]) ?? []).Where(source.Types.ContainsKey);
 
             foreach (var (key, type) in source.Types)
             {
@@ -797,7 +805,7 @@ internal sealed class Reachability
         private string TypeName(int id) => _types.First(pair => pair.Value == id).Key;
 
         internal (string? Hit, string? Unknown) Follow(string testType, string method, IEnumerable<string> startup, IReadOnlySet<string> changed, Touched touched,
-            IEnumerable<string>? mvcTypes, IEnumerable<string>? migrations, IEnumerable<string> modelConfigurations)
+            IReadOnlyCollection<string> assemblies, IEnumerable<string>? mvcTypes, IEnumerable<string>? migrations, IEnumerable<string>? modelConfigurations)
         {
             Touch(touched);
             _run++;
@@ -876,9 +884,7 @@ internal sealed class Reachability
             var foundAttributes = false;
             var foundMvcTypes = false;
             var foundMigrations = false;
-            var configuresModel = false;
-            var configuredModel = false;
-            var loadsAssemblies = false;
+            var configuresHostModel = false;
             var configuredAll = false;
             while (_typeHit == null && _pending.TryPop(out var current))
             {
@@ -1010,23 +1016,28 @@ internal sealed class Reachability
                     NameIndexed(migrations ?? []);
                 }
 
-                configuresModel |= node.ConfiguresModel;
-                loadsAssemblies |= node.LoadsAssemblies;
-                if (configuresModel && !configuredModel)
+                // The migrations of another assembly can run any code.
+                if (!node.MigrationsFrom.All(name => assemblies.Contains(name, StringComparer.OrdinalIgnoreCase)))
                 {
-                    configuredModel = true;
-                    NameIndexed(modelConfigurations);
-                }
-
-                if (configuresModel && loadsAssemblies && !configuredAll)
-                {
-                    configuredAll = true;
-                    NameIndexed(_modelConfigurations.Values.SelectMany(types => types));
+                    unknown ??= $"{node.Key}, which uses {node.FindsMigrations}";
                 }
 
                 if (node.ListsTypes != null)
                 {
                     listsTypes ??= $"{node.Key}, which uses {node.ListsTypes}";
+                }
+
+                if (node.ConfiguresHostModel && !configuresHostModel)
+                {
+                    configuresHostModel = true;
+                    NameIndexed(modelConfigurations ?? []);
+                }
+
+                // Code that cannot be followed can create the type from an assembly that it loads.
+                if (configuresHostModel && !configuredAll && (modelConfigurations == null || unknown != null || listsTypes != null))
+                {
+                    configuredAll = true;
+                    NameIndexed(_modelConfigurations.Values.SelectMany(types => types));
                 }
 
                 usesFound |= node.UsesFound;
@@ -4042,9 +4053,14 @@ internal sealed class Reachability
             if (owner == "Microsoft.EntityFrameworkCore.ModelBuilder" && name == "ApplyConfigurationsFromAssembly")
             {
                 // Documented to create exactly the IEntityTypeConfiguration types.
-                if (NamedAssembly(expression) is { } assembly)
+                var argument = FirstArgument(expression);
+                if (NamedAssembly(argument) is { } assembly)
                 {
                     (member.ConfiguresModelFrom ??= new(StringComparer.OrdinalIgnoreCase)).Add(assembly);
+                }
+                else if (IsAssemblyOfOwnType(argument))
+                {
+                    member.ConfiguresHostModel = true;
                 }
                 else
                 {
@@ -4054,8 +4070,6 @@ internal sealed class Reachability
                 return;
             }
 
-            member.LoadsAssemblies |= owner is "System.Reflection.Assembly" or "System.Runtime.Loader.AssemblyLoadContext" or "System.AppDomain" &&
-                symbol is IMethodSymbol && name.Contains("Load", StringComparison.Ordinal);
             if (owner == "System.Reflection.Assembly" && name is "GetType" or "GetTypes" or "GetExportedTypes" or "GetForwardedTypes" or "DefinedTypes" or "ExportedTypes" ||
                 owner == "System.Reflection.Module" && name is "GetType" or "GetTypes" or "FindTypes")
             {
@@ -4068,11 +4082,18 @@ internal sealed class Reachability
                     name is not ("GetAppliedMigrations" or "GetAppliedMigrationsAsync") ||
                 owner is "Microsoft.EntityFrameworkCore.Migrations.IMigrator" or "Microsoft.EntityFrameworkCore.Migrations.IMigrationsAssembly" or
                     "Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator" or "Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly" or
-                    "Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder" or "Microsoft.EntityFrameworkCore.Migrations.Design.MigrationsScaffolder" ||
-                // Only says where to find the migrations, but a library can run them on the context.
-                owner == "Microsoft.EntityFrameworkCore.Infrastructure.RelationalDbContextOptionsBuilder" && name == "MigrationsAssembly")
+                    "Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder" or "Microsoft.EntityFrameworkCore.Migrations.Design.MigrationsScaffolder")
             {
                 member.FindsMigrations ??= owner + "." + name;
+                return;
+            }
+
+            // Only says where to find the migrations, but a library can run them on the context.
+            if (owner == "Microsoft.EntityFrameworkCore.Infrastructure.RelationalDbContextOptionsBuilder" && name == "MigrationsAssembly" &&
+                NamedAssembly(FirstArgument(expression)) is { } source)
+            {
+                member.FindsMigrations ??= owner + "." + name;
+                (member.MigrationsFrom ??= new(StringComparer.OrdinalIgnoreCase)).Add(source);
                 return;
             }
 
@@ -4109,18 +4130,35 @@ internal sealed class Reachability
             }
         }
 
-        // The assembly of X when the first parameter gets typeof(X).Assembly. The expression is the call or the method name inside it.
-        private string? NamedAssembly(ExpressionSyntax? expression)
+        // What the first parameter gets. The expression is the call or the method name inside it.
+        private IOperation? FirstArgument(ExpressionSyntax? expression)
         {
             var name = expression?.Parent is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax ? expression.Parent : expression;
             var call = expression as InvocationExpressionSyntax ?? (name?.Parent is InvocationExpressionSyntax parent && parent.Expression == name ? parent : null);
-            return call != null && model.GetOperation(call, token) is IInvocationOperation invocation &&
-                invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == 0)?.Value is IPropertyReferenceOperation
-                {
-                    Property: { Name: "Assembly", ContainingType: var owner },
-                    Instance: ITypeOfOperation { TypeOperand: INamedTypeSymbol { TypeKind: not TypeKind.Error } type }
-                } && IsNamed(owner, "System.Type") ? type.ContainingAssembly?.Name : null;
+            return call != null && model.GetOperation(call, token) is IInvocationOperation invocation
+                ? invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == 0)?.Value : null;
         }
+
+        // The simple name of the assembly in typeof(X).Assembly, its FullName or GetName().Name, or a constant.
+        private static string? NamedAssembly(IOperation? value) => value switch
+        {
+            { ConstantValue: { HasValue: true, Value: string name } } => name.Split(',')[0].Trim(),
+            IPropertyReferenceOperation { Property: { Name: "Assembly", ContainingType: var owner }, Instance: ITypeOfOperation { TypeOperand: INamedTypeSymbol { TypeKind: not TypeKind.Error } type } }
+                when IsNamed(owner, "System.Type") => type.ContainingAssembly?.Name,
+            IPropertyReferenceOperation { Property: { Name: "FullName" or "Name", ContainingType: var owner }, Instance: { } assembly }
+                when IsNamed(owner, "System.Reflection.Assembly") || IsNamed(owner, "System.Reflection.AssemblyName") => NamedAssembly(assembly),
+            IInvocationOperation { TargetMethod: { Name: "GetName", ContainingType: var owner }, Instance: { } assembly }
+                when IsNamed(owner, "System.Reflection.Assembly") => NamedAssembly(assembly),
+            _ => null
+        };
+
+        // GetType().Assembly in a base class, or typeof(T).Assembly.
+        private static bool IsAssemblyOfOwnType(IOperation? value) => value is IPropertyReferenceOperation
+        {
+            Property: { Name: "Assembly", ContainingType: var owner },
+            Instance: ITypeOfOperation { TypeOperand: ITypeParameterSymbol } or
+                IInvocationOperation { TargetMethod: { Name: "GetType", Parameters: [], ContainingType.SpecialType: SpecialType.System_Object }, Instance: IInstanceReferenceOperation }
+        } && IsNamed(owner, "System.Type");
 
         private static bool InFramework(IMethodSymbol method) => method.ContainingType is { } type && InFramework(type);
 
