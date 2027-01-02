@@ -1854,6 +1854,26 @@ public class ImpactTypeChangeTests
     }
 
     [Test]
+    [Arguments("added", "public class Marker { }", "public class Marker { }", "public class Marker { } " + Migration, "Migrates")]
+    [Arguments("removed", Migration, Migration, "", "Migrates")]
+    [Arguments("other base", Migration, "Init : Migration", "Init : Kept", "Migrates")]
+    [Arguments("other id", Migration, "20260101", "20260201", "Migrates")]
+    [Arguments("edited", Migration, "{ }", "{ migrationBuilder.Sql(\"\"); }", "Migrates")]
+    [Arguments("other class", "public class Marker { public int A = 1; }", "A = 1", "A = 2", "")]
+    public async Task A_Changed_Set_Of_Migrations_Keeps_The_Tests_That_Migrate(string scenario, string code, string old, string text, string expected)
+    {
+        var files = new Dictionary<string, string>
+        {
+            ["Lib.cs"] = "using Microsoft.EntityFrameworkCore.Migrations; namespace Lib; public class Kept { protected virtual void Up(MigrationBuilder migrationBuilder) { } } " + code,
+            ["Suite.cs"] = "using Microsoft.EntityFrameworkCore; using Microsoft.EntityFrameworkCore.Infrastructure; using TUnit.Core; " +
+                "public class Tests { [Test] public void Migrates() => new DatabaseFacade().Migrate(); [Test] public void Other() { } }"
+        };
+        await Assert.That(Select(files, Edit(files, ("Lib.cs", old, text)))).IsEqualTo(expected).Because(scenario);
+    }
+
+    private const string Migration = "[Migration(\"20260101_Init\")] public class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { } }";
+
+    [Test]
     [Arguments("typeof GetMethods", "typeof(Lib.Adder).GetMethods()", "public static int Add(int a, int b) => a + b;", "public static int Add(int a, int b) => a + b; public static int Twice(int a) => a * 2;")]
     [Arguments("typeof GetFields for const", "typeof(Lib.Codes).GetFields()", "public const string NotFound = \"NOT_FOUND\";", "public const string NotFound = \"NOT_FOUND\"; public const string Gone = \"GONE\";")]
     [Arguments("runtime GetType GetFields", "new Lib.MyHub().GetType().GetFields()", "public int Ping() => 1;", "public int Ping() => 1; public const int Max = 5;")]

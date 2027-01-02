@@ -1338,7 +1338,7 @@ internal sealed class SourceImpact
             else
             {
                 Touched.Types.Add(key);
-                Touched.MayLoseMvcTypes = true;
+                Touched.MayLoseFoundTypes = true;
                 // A registration in it can name another type now, and nothing tells which one it named before. So can its base list
                 // or a constructor, which changes what creating it runs.
                 Touched.Rebound.Add(key);
@@ -1896,7 +1896,7 @@ internal sealed class SourceImpact
             // binds differently when it mentions one of them.
             var members = part.Members.Where(pair => pair.Value.Mentions?.Overlaps(names) != false).Select(pair => pair.Key).ToArray();
             Touched.Types.UnionWith(part.Types.Keys);
-            Touched.MayLoseMvcTypes = true;
+            Touched.MayLoseFoundTypes = true;
             Touched.Members.UnionWith(members);
             // A registration among them can name another type now, and so can what creating them runs.
             Touched.Dropped.UnionWith(members);
@@ -2459,7 +2459,7 @@ internal sealed class SourceImpact
     {
         // A method that chooses by type counts branch by branch, and the edit can also have dropped a branch.
         Touched.Dropped.UnionWith(changes.Redeclared.SelectMany(pair => pair.Value.Select(type => type + "::" + pair.Key)));
-        Touched.MayLoseMvcTypes |= changes.ChangesHeaders;
+        Touched.MayLoseFoundTypes |= changes.ChangesHeaders;
         foreach (var (method, types) in changes.Redeclared)
         {
             RecordRedeclared(method, types);
@@ -2624,7 +2624,7 @@ internal sealed class SourceImpact
         }
 
         Touched.AddsOrRemoves |= addedTypes.Length + removedTypes.Length + added.Length + removed.Length > 0;
-        Touched.MayLoseMvcTypes |= removedTypes.Length > 0;
+        Touched.MayLoseFoundTypes |= removedTypes.Length > 0;
         _mayRebind = null;
         foreach (var type in addedTypes.Concat(removedTypes))
         {

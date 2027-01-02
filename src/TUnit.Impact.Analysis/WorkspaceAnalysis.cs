@@ -346,7 +346,7 @@ internal sealed class WorkspaceAnalysis(bool reachable = false)
 
             source.Touched.Members.UnionWith(Reachability.DeclaredMembers(model, token));
             source.Touched.Types.UnionWith(Reachability.DeclaredTypes(tree.GetRoot(token)));
-            source.Touched.MayLoseMvcTypes = true;
+            source.Touched.MayLoseFoundTypes = true;
             if (tree.GetRoot(token) is CompilationUnitSyntax unit && unit.Members.Any(SyntaxKind.GlobalStatement))
             {
                 source.ResolveEntryPoint(compilation);
@@ -624,7 +624,7 @@ internal sealed class WorkspaceAnalysis(bool reachable = false)
 
                     source.Touched.Members.UnionWith(Reachability.DeclaredMembers(model, token));
                     source.Touched.Types.UnionWith(Reachability.DeclaredTypes(tree.GetRoot(token)));
-                    source.Touched.MayLoseMvcTypes = true;
+                    source.Touched.MayLoseFoundTypes = true;
                 }
             }
             else if (removed.Length > 0)

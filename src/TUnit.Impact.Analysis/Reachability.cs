@@ -84,6 +84,12 @@ internal sealed class Reachability
         // The member that makes MVC or Razor find controllers, pages and components in the assemblies of the test host.
         [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         public string? FindsMvcTypes { get; set; }
+        // The member that makes Entity Framework find the migrations and model snapshots in the assemblies of the test host.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public string? FindsMigrations { get; set; }
+        // The assemblies that the code names as the ones with the migrations.
+        [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        public HashSet<string>? MigrationsFrom { get; set; }
         // Called methods that another type declares than the one the call looks in first: a base type, an extension class or a using static
         // directive. By name, with the types whose members and bases the call looks in, or AnyType when it can look anywhere. Such a call
         // can have bound to a method that the edit took away.
@@ -160,17 +166,18 @@ internal sealed class Reachability
         internal Dictionary<string, bool> KeepsTypes { get; } = new(StringComparer.Ordinal);
         // Whether the edit added or removed a type or a member that the other sets do not record.
         internal bool AddsOrRemoves { get; set; }
-        // Whether a type can have stopped being one that MVC finds: it is gone, or its header changed or can name another base (#8321).
-        internal bool MayLoseMvcTypes { get; set; }
+        // Whether a type can have stopped being one that MVC or Entity Framework finds: it is gone, or its header changed or can name another base (#8321).
+        internal bool MayLoseFoundTypes { get; set; }
         // Changed, added or removed embedded .resx entries as "BaseName::Key" (#8193).
         internal HashSet<string> Resources { get; } = new(StringComparer.Ordinal);
     }
 
     /// <summary>Startup members run in every test host that loads the assembly: global hooks and module initializers.</summary>
     internal sealed record Part(Dictionary<string, Member> Members, Dictionary<string, Type> Types,
-        HashSet<string> Startup, HashSet<string> ModelConfigurations, HashSet<string> ModelConfigurationBases, HashSet<string>? MvcTypes = null)
+        HashSet<string> Startup, HashSet<string> ModelConfigurations, HashSet<string> ModelConfigurationBases, HashSet<string>? MvcTypes = null,
+        HashSet<string>? Migrations = null)
     {
-        internal Part() : this([], [], [], [], [], []) { }
+        internal Part() : this([], [], [], [], [], [], []) { }
 
         internal Member Member(string key)
         {
@@ -205,6 +212,8 @@ internal sealed class Reachability
     private readonly Dictionary<string, HashSet<string>> _modelConfigurations = new(StringComparer.OrdinalIgnoreCase);
     // For each type that MVC or Razor finds in an indexed assembly, the member that stands for what they do with it.
     private readonly Dictionary<string, HashSet<string>> _mvcTypes = new(StringComparer.OrdinalIgnoreCase);
+    // The migrations and model snapshots of every indexed assembly and their base types, also of those without any.
+    private readonly Dictionary<string, HashSet<string>> _migrations = new(StringComparer.OrdinalIgnoreCase);
     private Graph? _graph;
 
     internal void Merge(string assembly, Part part)
@@ -238,6 +247,12 @@ internal sealed class Reachability
             member.UsesFound |= source.UsesFound;
             member.ReadsAttributes |= source.ReadsAttributes;
             member.FindsMvcTypes ??= source.FindsMvcTypes;
+            member.FindsMigrations ??= source.FindsMigrations;
+            if (source.MigrationsFrom != null)
+            {
+                (member.MigrationsFrom ??= new(StringComparer.OrdinalIgnoreCase)).UnionWith(source.MigrationsFrom);
+            }
+
             foreach (var (method, types) in source.Fallbacks ?? [])
             {
                 member.AddFallback(method, types);
@@ -322,6 +337,12 @@ internal sealed class Reachability
         }
 
         mvcTypes.UnionWith(part.MvcTypes ?? []);
+        if (!_migrations.TryGetValue(assembly, out var migrations))
+        {
+            _migrations.Add(assembly, migrations = []);
+        }
+
+        migrations.UnionWith(part.Migrations ?? []);
     }
 
     /// <summary>
@@ -412,9 +433,11 @@ internal sealed class Reachability
     internal (string? Hit, string? Unknown) Follow(string type, string method, IReadOnlyCollection<string> assemblies, IReadOnlySet<string> changed,
         Touched? touched = null, IReadOnlyCollection<string>? hosts = null) =>
         (_graph ??= new Graph(_all, _modelConfigurations)).Follow(type, method, assemblies.SelectMany(a => _startup.GetValueOrDefault(a) ?? [])
-            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing,
-            // An assembly without an index can have any of them.
-            assemblies.All(_mvcTypes.ContainsKey) ? assemblies.SelectMany(a => _mvcTypes[a]) : null);
+            .Concat((hosts ?? []).Select(EntryPointKey)), changed, touched ?? Nothing, assemblies, Found(_mvcTypes, assemblies), Found(_migrations, assemblies));
+
+    // Null when one of the assemblies has no index, because it can have any of them.
+    private static IEnumerable<string>? Found(Dictionary<string, HashSet<string>> types, IReadOnlyCollection<string> assemblies) =>
+        assemblies.All(types.ContainsKey) ? assemblies.SelectMany(a => types[a]) : null;
 
     /// <summary>The key of a test host's own top-level statements, apart from the <c>Program::&lt;Main&gt;$</c> of other projects.</summary>
     internal static string EntryPointKey(string? assembly) => "<entry " + assembly + ">::<Main>$";
@@ -438,7 +461,8 @@ internal sealed class Reachability
     {
         private sealed record Node(string Key, int[] Calls, int[] Dispatches, int[] Creates, int[] Names, int[] Uses, string? Unknown, bool FindsMembers,
             bool FindsFields, bool InvokesMembers, int[] Attributes, (int Type, int[] Members)[] Registers, bool OnlyRegisters, string[] Eager, int[] Asks, bool Positional,
-            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, Dictionary<string, HashSet<string>>? Fallbacks);
+            string[] Resources, string? ListsTypes, bool UsesFound, bool ReadsAttributes, string? FindsMvcTypes, string? FindsMigrations, string[] MigrationsFrom,
+            Dictionary<string, HashSet<string>>? Fallbacks);
         private sealed record TypeNode(int[] Bases, int[] Members, int[] Tests, int[] Callbacks, int[] ValueTypes, (int Slot, int[] Members)[] Implements);
 
         private readonly Dictionary<string, int> _members = new(StringComparer.Ordinal);
@@ -501,7 +525,8 @@ internal sealed class Reachability
                     Types(member.Uses), member.Unknown, member.FindsMembers, member.FindsFields, member.InvokesMembers, Types(member.Attributes),
                     member.Registers.Select(pair => (Id(_types, pair.Key), Members(pair.Value))).ToArray(), member.OnlyRegisters && !member.Ordinary,
                     member.Eager?.ToArray() ?? [], Types(member.Asks ?? []), member.Positional, member.Resources?.ToArray() ?? [],
-                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.Fallbacks);
+                    member.ListsTypes, member.UsesFound, member.ReadsAttributes, member.FindsMvcTypes, member.FindsMigrations, member.MigrationsFrom?.ToArray() ?? [],
+                    member.Fallbacks);
                 Set(nodes, Id(_members, key), node);
             }
 
@@ -773,7 +798,7 @@ internal sealed class Reachability
         private string TypeName(int id) => _types.First(pair => pair.Value == id).Key;
 
         internal (string? Hit, string? Unknown) Follow(string testType, string method, IEnumerable<string> startup, IReadOnlySet<string> changed, Touched touched,
-            IEnumerable<string>? mvcTypes)
+            IReadOnlyCollection<string> assemblies, IEnumerable<string>? mvcTypes, IEnumerable<string>? migrations)
         {
             Touch(touched);
             _run++;
@@ -851,6 +876,7 @@ internal sealed class Reachability
             var readsAttributes = false;
             var foundAttributes = false;
             var foundMvcTypes = false;
+            var foundMigrations = false;
             while (_typeHit == null && _pending.TryPop(out var current))
             {
                 if (_nodes[current] is not { } node)
@@ -959,7 +985,7 @@ internal sealed class Reachability
                 if (node.FindsMvcTypes != null && !foundMvcTypes)
                 {
                     foundMvcTypes = true;
-                    if (mvcTypes == null || touched.MayLoseMvcTypes)
+                    if (mvcTypes == null || touched.MayLoseFoundTypes)
                     {
                         unknown ??= $"{node.Key}, which uses {node.FindsMvcTypes}";
                     }
@@ -968,6 +994,30 @@ internal sealed class Reachability
                     {
                         Push(_members[key]);
                     }
+                }
+
+                if (node.FindsMigrations != null && !foundMigrations)
+                {
+                    foundMigrations = true;
+                    if (migrations == null || touched.MayLoseFoundTypes)
+                    {
+                        unknown ??= $"{node.Key}, which uses {node.FindsMigrations}";
+                    }
+
+                    foreach (var key in migrations ?? [])
+                    {
+                        // A base type of a library has no index.
+                        if (_source.Types.ContainsKey(key))
+                        {
+                            Name(_types[key]);
+                        }
+                    }
+                }
+
+                // The migrations of another assembly can run any code.
+                if (!node.MigrationsFrom.All(name => assemblies.Contains(name, StringComparer.OrdinalIgnoreCase)))
+                {
+                    unknown ??= $"{node.Key}, which uses {node.FindsMigrations}";
                 }
 
                 if (node.ListsTypes != null)
@@ -1379,6 +1429,16 @@ internal sealed class Reachability
         path.Split('/', '\\') is [.., "TUnit.Core.SourceGenerator", var generator, _] &&
         generator.StartsWith("TUnit.Core.SourceGenerator.", StringComparison.Ordinal);
 
+    internal static bool IsNamed(ITypeSymbol? type, string name) => type?.OriginalDefinition.ToDisplayString().Split('<')[0] == name;
+
+    internal static IEnumerable<INamedTypeSymbol> Bases(INamedTypeSymbol type)
+    {
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            yield return current;
+        }
+    }
+
     private sealed class Walker(SemanticModel model, Part part, CancellationToken token, IReadOnlySet<string>? external)
     {
         // Compiler patterns can call these on an instance without an expression that names them.
@@ -1396,7 +1456,6 @@ internal sealed class Reachability
         // Code of a project outside the repository has source locations, but no index, so calls into it would lead nowhere.
         private bool InSource(ISymbol symbol) => symbol.OriginalDefinition.Locations.Any(location => location.IsInSource) &&
             external?.Contains(symbol.OriginalDefinition.ContainingAssembly?.Name ?? "") != true;
-        private static bool IsNamed(ITypeSymbol? type, string name) => type?.OriginalDefinition.ToDisplayString().Split('<')[0] == name;
 
         internal void Run()
         {
@@ -1649,7 +1708,7 @@ internal sealed class Reachability
                 initializers.Unknown ??= "an application started by the test";
             }
 
-            if (ConfiguresEntity(type))
+            if (EntityFrameworkCore.ConfiguresEntity(type))
             {
                 part.ModelConfigurations.Add(key);
                 // Base types from a compiled reference have no other link, and Entity Framework runs their code too. A base class can
@@ -1659,7 +1718,13 @@ internal sealed class Reachability
                     part.ModelConfigurationBases.Add(TypeKey(current));
                 }
 
-                part.ModelConfigurationBases.UnionWith(type.AllInterfaces.Where(ConfiguresEntity).Select(TypeKey));
+                part.ModelConfigurationBases.UnionWith(type.AllInterfaces.Where(EntityFrameworkCore.ConfiguresEntity).Select(TypeKey));
+            }
+
+            if (EntityFrameworkCore.IsMigration(type))
+            {
+                // Base types from a compiled reference have no other link.
+                (part.Migrations ?? throw new InvalidOperationException("A part of the index lists its migrations.")).UnionWith(Bases(type).Select(TypeKey));
             }
 
             if (ExtendsMvc(type))
@@ -1671,9 +1736,6 @@ internal sealed class Reachability
             {
                 AddMvcType(type, key);
             }
-
-            static bool ConfiguresEntity(INamedTypeSymbol type) =>
-                type.AllInterfaces.Any(contract => IsNamed(contract, "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration"));
 
             foreach (var constructor in type.InstanceConstructors)
             {
@@ -3831,14 +3893,6 @@ internal sealed class Reachability
                 type.ContainingNamespace?.ToDisplayString() == "System.Reflection" && !IsNamed(type, "System.Reflection.MethodInvoker") &&
                 !IsNamed(type, "System.Reflection.ConstructorInvoker"));
 
-        private static IEnumerable<INamedTypeSymbol> Bases(INamedTypeSymbol type)
-        {
-            for (var current = type; current != null; current = current.BaseType)
-            {
-                yield return current;
-            }
-        }
-
         // Runs a member that reflection found.
         private static bool InvokesMembers(ISymbol symbol) => symbol is IMethodSymbol { ContainingType: { } type } method &&
             (method.Name == "Invoke" && (IsNamed(type, "System.Reflection.MethodBase") || IsNamed(type, "System.Reflection.MethodInfo") ||
@@ -3965,10 +4019,10 @@ internal sealed class Reachability
             var type = symbol.ContainingType;
             var owner = type.OriginalDefinition.ToDisplayString().Split('<')[0];
             var name = symbol.Name;
-            if (owner == "Microsoft.EntityFrameworkCore.ModelBuilder" && name == "ApplyConfigurationsFromAssembly")
+            if (EntityFrameworkCore.AppliesConfigurations(owner, name))
             {
                 // Documented to create exactly the IEntityTypeConfiguration types.
-                if (NamedAssembly(expression) is { } assembly)
+                if (NamedAssembly(FirstArgument(expression)) is { } assembly)
                 {
                     (member.ConfiguresModelFrom ??= new(StringComparer.OrdinalIgnoreCase)).Add(assembly);
                 }
@@ -3985,6 +4039,21 @@ internal sealed class Reachability
             {
                 member.ListsTypes ??= owner + "." + name;
                 return;
+            }
+
+            if (EntityFrameworkCore.UsesMigrations(owner, name))
+            {
+                member.FindsMigrations ??= owner + "." + name;
+                if (!EntityFrameworkCore.NamesMigrationsAssembly(owner, name))
+                {
+                    return;
+                }
+
+                if (NamedAssembly(FirstArgument(expression)) is { } source)
+                {
+                    (member.MigrationsFrom ??= new(StringComparer.OrdinalIgnoreCase)).Add(source);
+                    return;
+                }
             }
 
             // MVC and Razor find controllers, pages and components in the application's assemblies.
@@ -4020,18 +4089,27 @@ internal sealed class Reachability
             }
         }
 
-        // The assembly of X when the first parameter gets typeof(X).Assembly. The expression is the call or the method name inside it.
-        private string? NamedAssembly(ExpressionSyntax? expression)
+        // What the first parameter gets. The expression is the call or the method name inside it.
+        private IOperation? FirstArgument(ExpressionSyntax? expression)
         {
             var name = expression?.Parent is MemberAccessExpressionSyntax or MemberBindingExpressionSyntax ? expression.Parent : expression;
             var call = expression as InvocationExpressionSyntax ?? (name?.Parent is InvocationExpressionSyntax parent && parent.Expression == name ? parent : null);
-            return call != null && model.GetOperation(call, token) is IInvocationOperation invocation &&
-                invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == 0)?.Value is IPropertyReferenceOperation
-                {
-                    Property: { Name: "Assembly", ContainingType: var owner },
-                    Instance: ITypeOfOperation { TypeOperand: INamedTypeSymbol { TypeKind: not TypeKind.Error } type }
-                } && IsNamed(owner, "System.Type") ? type.ContainingAssembly?.Name : null;
+            return call != null && model.GetOperation(call, token) is IInvocationOperation invocation
+                ? invocation.Arguments.FirstOrDefault(argument => argument.Parameter?.Ordinal == 0)?.Value : null;
         }
+
+        // The simple name of the assembly in typeof(X).Assembly, its FullName or GetName().Name, or a constant.
+        private static string? NamedAssembly(IOperation? value) => value switch
+        {
+            { ConstantValue: { HasValue: true, Value: string name } } => name.Split(',')[0].Trim(),
+            IPropertyReferenceOperation { Property: { Name: "Assembly", ContainingType: var owner }, Instance: ITypeOfOperation { TypeOperand: INamedTypeSymbol { TypeKind: not TypeKind.Error } type } }
+                when IsNamed(owner, "System.Type") => type.ContainingAssembly?.Name,
+            IPropertyReferenceOperation { Property: { Name: "FullName" or "Name", ContainingType: var owner }, Instance: { } assembly }
+                when IsNamed(owner, "System.Reflection.Assembly") || IsNamed(owner, "System.Reflection.AssemblyName") => NamedAssembly(assembly),
+            IInvocationOperation { TargetMethod: { Name: "GetName", ContainingType: var owner }, Instance: { } assembly }
+                when IsNamed(owner, "System.Reflection.Assembly") => NamedAssembly(assembly),
+            _ => null
+        };
 
         private static bool InFramework(IMethodSymbol method) => method.ContainingType is { } type && InFramework(type);
 

@@ -32,6 +32,50 @@ public class ImpactReachabilityTests
         {
             public interface IEntityTypeConfiguration<T> { void Configure(T builder); }
             public class ModelBuilder { public ModelBuilder ApplyConfigurationsFromAssembly(Assembly assembly, Func<Type, bool>? predicate = null) => this; }
+            public static class RelationalDatabaseFacadeExtensions
+            {
+                public static void Migrate(this Infrastructure.DatabaseFacade database) { }
+                public static System.Threading.Tasks.Task MigrateAsync(this Infrastructure.DatabaseFacade database) => null!;
+                public static string[] GetAppliedMigrations(this Infrastructure.DatabaseFacade database) => [];
+                public static System.Threading.Tasks.Task<string[]> GetAppliedMigrationsAsync(this Infrastructure.DatabaseFacade database) => null!;
+                public static string[] GetMigrations(this Infrastructure.DatabaseFacade database) => [];
+                public static bool HasPendingModelChanges(this Infrastructure.DatabaseFacade database) => false;
+                public static void OpenConnection(this Infrastructure.DatabaseFacade database) { }
+            }
+        }
+        namespace Microsoft.EntityFrameworkCore.Infrastructure
+        {
+            public class DatabaseFacade { public bool EnsureCreated() => true; }
+            public abstract class ModelSnapshot { protected abstract void BuildModel(ModelBuilder modelBuilder); }
+            public abstract class RelationalDbContextOptionsBuilder<TBuilder, TExtension>
+            {
+                public virtual TBuilder MigrationsAssembly(string? assemblyName) => default!;
+                public virtual TBuilder MigrationsAssembly(Assembly assembly) => default!;
+            }
+            public class SqliteDbContextOptionsBuilder : RelationalDbContextOptionsBuilder<SqliteDbContextOptionsBuilder, object> { }
+        }
+        namespace Microsoft.EntityFrameworkCore.Migrations
+        {
+            public class MigrationAttribute(string id) : Attribute { public string Id => id; }
+            public class MigrationBuilder { public void Sql(string sql) { } }
+            public abstract class Migration { protected abstract void Up(MigrationBuilder migrationBuilder); protected virtual void Down(MigrationBuilder migrationBuilder) { } }
+            public interface IMigrator { void Migrate(string? targetMigration = null); }
+            public interface IMigrationsAssembly { System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations { get; } void AddMigrations(Assembly assembly); }
+            public static class MigrationsAssemblyExtensions { public static string GetMigrationId(this IMigrationsAssembly assembly, string nameOrId) => nameOrId; }
+        }
+        namespace Microsoft.EntityFrameworkCore.Migrations.Internal
+        {
+            public class Migrator : IMigrator { public virtual void Migrate(string? targetMigration = null) { } }
+            public class MigrationsAssembly : IMigrationsAssembly
+            {
+                public virtual System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations => null!;
+                public virtual void AddMigrations(Assembly assembly) { }
+            }
+        }
+        namespace Microsoft.EntityFrameworkCore.Migrations.Design
+        {
+            public interface IMigrationsScaffolder { object ScaffoldMigration(string migrationName, string? rootNamespace); }
+            public class MigrationsScaffolder : IMigrationsScaffolder { public virtual object ScaffoldMigration(string migrationName, string? rootNamespace) => null!; }
         }
         namespace Microsoft.Extensions.DependencyInjection
         {
@@ -180,6 +224,8 @@ public class ImpactReachabilityTests
         using System.Linq;
         using System.Threading.Tasks;
         using Microsoft.EntityFrameworkCore;
+        using Microsoft.EntityFrameworkCore.Infrastructure;
+        using Microsoft.EntityFrameworkCore.Migrations;
         using Microsoft.Extensions.DependencyInjection;
         using ThirdParty;
         using TUnit.Core;
@@ -1010,6 +1056,92 @@ public class ImpactReachabilityTests
         await Assert.That(Outcome(source, method: "Other")).IsEqualTo("unaffected").Because(scenario);
         // Another assembly of the test host has no index.
         await Assert.That(source.Reach!.Follow("Tests", "Check", ["Fixture", "Missing"], new HashSet<string>(), source.Touched).Unknown).IsNotNull().Because(scenario);
+    }
+
+    private const string Migrates = "class Tests { [Test] public void Check() => new DatabaseFacade().Migrate(); [Test] public void Other() { } }";
+
+    [Test]
+    [Arguments("migration", "class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); }", "runs")]
+    [Arguments("migration that reverts", "class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { } protected override void Down(MigrationBuilder migrationBuilder) => App.Changed(); }", "runs")]
+    [Arguments("base class of a migration", "abstract class Root : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); } class Init : Root { }", "runs")]
+    [Arguments("model snapshot", "class Snapshot : ModelSnapshot { protected override void BuildModel(ModelBuilder modelBuilder) => App.Changed(); }", "runs")]
+    [Arguments("base class for the migrations of a library", "public abstract class Root : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); }", "runs")]
+    [Arguments("other class", "class Init { void Up(MigrationBuilder migrationBuilder) => App.Changed(); }", "unaffected")]
+    public async Task Migrating_A_Database_Reaches_The_Migrations(string scenario, string type, string expected)
+    {
+        var source = Edit(type + Migrates);
+        await Assert.That(Outcome(source)).IsEqualTo(expected).Because(scenario);
+        await Assert.That(Outcome(source, method: "Other")).IsEqualTo("unaffected").Because(scenario);
+        // Another assembly of the test host has no index.
+        await Assert.That(source.Reach!.Follow("Tests", "Check", ["Fixture", "Missing"], new HashSet<string>(), source.Touched).Unknown).IsNotNull().Because(scenario);
+    }
+
+    [Test]
+    [Arguments("asynchronous", "new DatabaseFacade().MigrateAsync();", "runs")]
+    [Arguments("method group", "Action migrate = new DatabaseFacade().Migrate; migrate();", "runs")]
+    [Arguments("list", "Library.Use(new DatabaseFacade().GetMigrations());", "runs")]
+    [Arguments("comparison with the model", "Library.Use(new DatabaseFacade().HasPendingModelChanges());", "runs")]
+    [Arguments("service", "((IMigrator)null!).Migrate();", "runs")]
+    [Arguments("service that lists", "Library.Use(((IMigrationsAssembly)null!).Migrations);", "runs")]
+    [Arguments("service that finds one", "Library.Use(((IMigrationsAssembly)null!).GetMigrationId(\"Init\"));", "runs")]
+    [Arguments("service that compares", "((Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder)null!).ScaffoldMigration(\"Next\", null);", "runs")]
+    [Arguments("class of the service", "((Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator)null!).Migrate();", "runs")]
+    [Arguments("class of the service that lists", "Library.Use(((Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly)null!).Migrations);", "runs")]
+    [Arguments("class of the service that compares", "((Microsoft.EntityFrameworkCore.Migrations.Design.MigrationsScaffolder)null!).ScaffoldMigration(\"Next\", null);", "runs")]
+    [Arguments("history of the database", "Library.Use(new DatabaseFacade().GetAppliedMigrations());", "unaffected")]
+    [Arguments("asynchronous history of the database", "new DatabaseFacade().GetAppliedMigrationsAsync();", "unaffected")]
+    // A library can run them.
+    [Arguments("named assembly", "Library.Use(new SqliteDbContextOptionsBuilder().MigrationsAssembly(\"Fixture\"));", "runs")]
+    [Arguments("assembly of a type", "Library.Use(new SqliteDbContextOptionsBuilder().MigrationsAssembly(typeof(Tests).Assembly));", "runs")]
+    [Arguments("database without migrations", "new DatabaseFacade().EnsureCreated(); new DatabaseFacade().OpenConnection();", "unaffected")]
+    public async Task Only_Calls_That_Use_Migrations_Reach_Them(string scenario, string statements, string expected)
+    {
+        var source = Edit("class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); } class Tests { [Test] public void Check() { " + statements + " } }");
+        await Assert.That(Outcome(source)).IsEqualTo(expected).Because(scenario);
+    }
+
+    [Test]
+    [Arguments("\"Fixture\"", "unaffected")]
+    [Arguments("\"fixture, Version=1.0.0.0, Culture=neutral\"", "unaffected")]
+    [Arguments("Name", "unaffected")]
+    [Arguments("typeof(Tests).Assembly", "unaffected")]
+    [Arguments("typeof(Tests).Assembly.FullName", "unaffected")]
+    [Arguments("typeof(Tests).Assembly.GetName().Name", "unaffected")]
+    // The migrations of these can run any code of the repository.
+    [Arguments("\"Package\"", "unknown")]
+    [Arguments("typeof(Library).Assembly", "unknown")]
+    [Arguments("System.Reflection.Assembly.LoadFrom(\"Package.dll\")", "unknown")]
+    [Arguments("Environment.GetEnvironmentVariable(\"MIGRATIONS\")", "unknown")]
+    public async Task Naming_The_Migrations_Assembly_Ignores_Other_Edits_When_It_Is_Known(string assembly, string expected)
+    {
+        await Assert.That(Outcome(Edit("class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { } } " +
+            "class Tests { const string Name = \"Fixture\"; [Test] public void Check() => new SqliteDbContextOptionsBuilder().MigrationsAssembly(" + assembly + "); }"))).StartsWith(expected);
+    }
+
+    [Test]
+    [Arguments("IMigrationsAssembly", "typeof(Tests).Assembly", "unaffected")]
+    [Arguments("IMigrationsAssembly", "typeof(Library).Assembly", "unknown")]
+    [Arguments("IMigrationsAssembly", "System.Reflection.Assembly.LoadFrom(\"Package.dll\")", "unknown")]
+    [Arguments("Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly", "typeof(Tests).Assembly", "unaffected")]
+    [Arguments("Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly", "typeof(Library).Assembly", "unknown")]
+    public async Task Adding_The_Migrations_Of_An_Assembly_Ignores_Other_Edits_When_It_Is_Known(string service, string assembly, string expected)
+    {
+        var code = "class Tests { [Test] public void Check() => ((" + service + ")null!).AddMigrations(" + assembly + "); } class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) ";
+        await Assert.That(Outcome(Edit(code + "{ } }"))).StartsWith(expected);
+        await Assert.That(Outcome(Edit(code + "=> App.Changed(); }"))).IsEqualTo("runs");
+    }
+
+    [Test]
+    public async Task A_Fixture_That_Migrates_Reaches_The_Migrations()
+    {
+        var source = Edit("""
+            class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) => App.Changed(); }
+            class DatabaseFixture { public Task InitializeAsync() => new DatabaseFacade().MigrateAsync(); }
+            [ClassDataSource<DatabaseFixture>] class Tests { [Test] public void Check() { } }
+            class OtherTests { [Test] public void Check() { } }
+            """);
+        await Assert.That(Outcome(source)).IsEqualTo("runs");
+        await Assert.That(Outcome(source, "OtherTests")).IsEqualTo("unaffected");
     }
 
     [Test]
@@ -3012,6 +3144,24 @@ public class ImpactReachabilityTests
             ": Root<Order>, IEntityTypeConfiguration<Order> { }") + helper;
         ModelProject[] projects = [new("Orders", orders + " { }"), new("Catalog", CatalogProject)];
         await Assert.That(await Selected(projects, "Orders", orders + " : Root<Order> { }")).IsEqualTo("");
+    }
+
+    [Test]
+    [Arguments(false)]
+    [Arguments(true)]
+    public async Task A_Migration_Only_Counts_For_Test_Hosts_That_Load_It(bool compiled)
+    {
+        const string root = "public abstract class Root : Migration { protected override void Up(MigrationBuilder migrationBuilder) { _ = 1; } }";
+        const string migrations = "public class Init : Root { protected override void Down(MigrationBuilder migrationBuilder) { _ = 1; } }";
+        ModelProject[] projects =
+        [
+            new("Root", root),
+            new("Migrations", migrations, "Root") { CompiledReferences = compiled },
+            new("Orders", "public class OrdersTests { [Test] public void Builds() => new DatabaseFacade().Migrate(); [Test] public void Other() { } }", "Migrations") { CompiledReferences = compiled },
+            new("Catalog", "public class CatalogTests { [Test] public void Builds() => new DatabaseFacade().Migrate(); [Test] public void Other() { } }")
+        ];
+        await Assert.That(await Selected(projects, "Migrations", migrations.Replace("_ = 1;", ""))).IsEqualTo("OrdersTests.Builds");
+        await Assert.That(await Selected(projects, "Root", root.Replace("_ = 1;", ""))).IsEqualTo("OrdersTests.Builds");
     }
 
     private sealed record ModelProject(string Name, string Code, params string[] References)
