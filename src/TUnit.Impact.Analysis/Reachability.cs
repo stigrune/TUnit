@@ -298,8 +298,9 @@ internal sealed class Reachability
         foreach (var (key, source) in part.Types)
         {
             var type = _all.Type(key);
+            // Equally named types of two projects merge, and only one of them can be abstract.
+            type.IsAbstract = source.IsAbstract && (type.Assemblies.Length == 0 || type.IsAbstract);
             type.Assemblies = type.Assemblies.Length == 0 ? declaring : [.. type.Assemblies.Union(declaring, StringComparer.OrdinalIgnoreCase)];
-            type.IsAbstract |= source.IsAbstract;
             type.Bases.UnionWith(source.Bases);
             if (source.Interfaces != null)
             {
@@ -484,6 +485,8 @@ internal sealed class Reachability
         private readonly Dictionary<string, List<string>> _genericTypes = new(StringComparer.Ordinal);
         private readonly Part _source;
         private readonly Dictionary<string, HashSet<string>> _modelConfigurations;
+        private readonly Dictionary<int, HashSet<int>> _derived = [];
+        private ILookup<int, int>? _children;
         private readonly Node?[] _nodes;
         private readonly TypeNode?[] _typeNodes;
         private readonly List<(int Type, int[] Members)>?[] _implementations;
@@ -492,6 +495,9 @@ internal sealed class Reachability
         private readonly int[] _live;
         private readonly int[] _named;
         private readonly int[] _namedTests;
+        // The types that the code itself names, without their base types and the types of their properties.
+        private readonly int[] _written;
+        private readonly int[] _created;
         private readonly int[] _used;
         // The types of libraries that a registration counts for, which code that asks for AnyLibraryType can ask for.
         private readonly int[] _libraryTypes;
@@ -589,6 +595,8 @@ internal sealed class Reachability
             _live = new int[_typeNodes.Length];
             _named = new int[_typeNodes.Length];
             _namedTests = new int[_typeNodes.Length];
+            _written = new int[_typeNodes.Length];
+            _created = new int[_typeNodes.Length];
             _used = new int[_typeNodes.Length];
 
             static int Id(Dictionary<string, int> ids, string key)
@@ -1038,7 +1046,7 @@ internal sealed class Reachability
 
                 if (node.ConfiguresOwnModel)
                 {
-                    ownModels.Add(_types.GetValueOrDefault(node.Key.Split("::")[0], -1));
+                    ownModels.Add(_types[node.Key.Split("::")[0]]);
                 }
 
                 usesFound |= node.UsesFound;
@@ -1098,11 +1106,13 @@ internal sealed class Reachability
 
                 foreach (var type in node.Creates)
                 {
+                    _created[type] = _run;
                     Live(type);
                 }
 
                 foreach (var type in node.Names)
                 {
+                    _written[type] = _run;
                     Name(type);
                 }
 
@@ -1156,10 +1166,14 @@ internal sealed class Reachability
                 var added = false;
                 foreach (var own in ownModels)
                 {
-                    var created = _liveTypes.Where(type => _typeNodes[type] is { IsAbstract: false } && DerivesFrom(type, own)).ToArray();
-                    // Without a type that the code names, the instance comes from a library or from an assembly that the code loads.
-                    foreach (var assembly in created.Length == 0 || unknown != null || listsTypes != null ? _modelConfigurations.Keys
-                        : created.SelectMany(type => _typeNodes[type]!.Assemblies))
+                    // A type that the code creates, or the base of one that it creates or names, counts only itself. For others, a library can
+                    // supply any type that derives from it.
+                    var types = Derived(own).Where(type => _live[type] == _run)
+                        .SelectMany(type => _written[type] != _run && Derived(type).Any(known => _created[known] == _run || _written[known] == _run) ? [type] : Derived(type))
+                        .Where(type => _typeNodes[type] is { IsAbstract: false }).ToArray();
+                    // Without such a type, the instance comes from a library or from an assembly that the code loads.
+                    foreach (var assembly in types.Length == 0 || unknown != null || listsTypes != null ? _modelConfigurations.Keys
+                        : types.SelectMany(type => _typeNodes[type]!.Assemblies))
                     {
                         if (configured.Add(assembly))
                         {
@@ -1173,28 +1187,28 @@ internal sealed class Reachability
             }
         }
 
-        private bool DerivesFrom(int type, int parent)
+        // The type and every type that derives from it.
+        private HashSet<int> Derived(int type)
         {
-            // Projects can declare equally named types, and their merged base types can form a cycle.
-            var seen = new HashSet<int>();
-            var pending = new Stack<int>([type]);
-            while (pending.TryPop(out var current))
+            if (!_derived.TryGetValue(type, out var all))
             {
-                if (current == parent)
+                _children ??= Enumerable.Range(0, _typeNodes.Length).SelectMany(child => (_typeNodes[child]?.Bases ?? []).Select(parent => (Parent: parent, Child: child)))
+                    .ToLookup(pair => pair.Parent, pair => pair.Child);
+                _derived.Add(type, all = [type]);
+                var pending = new Stack<int>(all);
+                while (pending.TryPop(out var current))
                 {
-                    return true;
-                }
-
-                if (seen.Add(current))
-                {
-                    foreach (var next in _typeNodes[current]?.Bases ?? [])
+                    foreach (var child in _children[current])
                     {
-                        pending.Push(next);
+                        if (all.Add(child))
+                        {
+                            pending.Push(child);
+                        }
                     }
                 }
             }
 
-            return false;
+            return all;
         }
 
         /// <summary>Whether every change is an edit of a method body that leaves the types of the assembly as they are.</summary>

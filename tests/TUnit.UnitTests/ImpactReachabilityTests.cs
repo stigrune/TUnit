@@ -3048,7 +3048,8 @@ public class ImpactReachabilityTests
 
     private const string SharedProject = "public abstract class SharedContext { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(GetType().Assembly); } " +
         "public class SharedConfiguration : IEntityTypeConfiguration<string> { public void Configure(string builder) { _ = 1; } } " +
-        "public class PluginAttribute(Type context) : Attribute { public Type Context => context; }";
+        "public class PluginAttribute(Type context) : Attribute { public Type Context => context; } " +
+        "public class Holder { public SharedContext Context { get; set; } = null!; }";
 
     // The project, with a context that inherits Build.
     private static string WithSharedContext(string code, string name) => code.Replace($"class {name}Context {{ public void Build(ModelBuilder builder) => " +
@@ -3069,13 +3070,31 @@ public class ImpactReachabilityTests
     [Arguments("its own context", "new CatalogContext()", "OrdersTests.Builds")]
     [Arguments("its own context from a library", "Library.Create<CatalogContext>(\"Catalog.dll\")", "OrdersTests.Builds")]
     [Arguments("any context from a library", "Library.Create<SharedContext>(\"Orders.dll\")", "OrdersTests.Builds,CatalogTests.Builds")]
+    [Arguments("its own context and any context from a library", "new CatalogContext().Build(new()); Library.Create<SharedContext>(\"Orders.dll\")", "OrdersTests.Builds,CatalogTests.Builds")]
+    [Arguments("property that a library sets", "Library.Create<Holder>(\"Orders.dll\").Context", "OrdersTests.Builds,CatalogTests.Builds")]
     [Arguments("context of a loaded assembly", "((SharedContext)Activator.CreateInstance(Assembly.LoadFrom(\"Orders.dll\").GetCustomAttribute<PluginAttribute>()!.Context)!)", "OrdersTests.Builds,CatalogTests.Builds")]
-    public async Task A_Shared_Base_Context_Uses_Every_Configuration_When_The_Test_Names_No_Derived_Context(string scenario, string context, string expected)
+    [Arguments("loaded context that the test compares", "((SharedContext)Activator.CreateInstance(Assembly.LoadFrom(\"Orders.dll\").GetCustomAttribute<PluginAttribute>()!.Context, typeof(SharedContext).Name)!)", "OrdersTests.Builds,CatalogTests.Builds")]
+    public async Task A_Shared_Base_Context_Uses_The_Configurations_Of_Each_Context_That_A_Library_Can_Supply(string scenario, string context, string expected)
     {
-        var orders = WithSharedContext(OrdersProject, "Orders");
-        ModelProject[] projects = [new("Shared", SharedProject), new("Orders", orders, "Shared"),
-            new("Catalog", WithSharedContext(CatalogProject, "Catalog").Replace("new CatalogContext()", context), "Shared")];
-        await Assert.That(await Selected(projects, "Orders", orders.Replace("_ = 1;", ""))).IsEqualTo(expected).Because(scenario);
+        foreach (var modifier in new[] { "abstract ", "" })
+        {
+            var orders = WithSharedContext(OrdersProject, "Orders");
+            ModelProject[] projects = [new("Shared", SharedProject.Replace("abstract ", modifier)), new("Orders", orders, "Shared"),
+                new("Catalog", WithSharedContext(CatalogProject, "Catalog").Replace("=> new CatalogContext().Build(new());", "{ " + context + ".Build(new()); }"), "Shared")];
+            await Assert.That(await Selected(projects, "Orders", orders.Replace("_ = 1;", ""))).IsEqualTo(expected).Because($"{scenario}, {modifier}base");
+        }
+    }
+
+    [Test]
+    [Arguments("Orders", "Stock")]
+    [Arguments("Stock", "Orders")]
+    public async Task An_Equally_Named_Abstract_Context_Does_Not_Hide_The_Other_One(string first, string second)
+    {
+        const string module = "class ModuleContext : SharedContext { } ";
+        const string shared = SharedProject + " public class ExtraContext : SharedContext { }";
+        var orders = "public " + module + WithSharedContext(OrdersProject, "Orders").Replace("=> new OrdersContext().Build(new());", "{ new ExtraContext().Build(new()); new ModuleContext().Build(new()); }");
+        var projects = new Dictionary<string, ModelProject> { ["Orders"] = new("Orders", orders, "Shared"), ["Stock"] = new("Stock", "public abstract " + module, "Shared") };
+        await Assert.That(await Selected([new("Shared", shared), projects[first], projects[second]], "Orders", orders.Replace("_ = 1;", ""))).IsEqualTo("OrdersTests.Builds");
     }
 
     // The tests that an edit of a configuration of Orders selects, when the context of Catalog builds its model with the code.
