@@ -1429,6 +1429,16 @@ internal sealed class Reachability
         path.Split('/', '\\') is [.., "TUnit.Core.SourceGenerator", var generator, _] &&
         generator.StartsWith("TUnit.Core.SourceGenerator.", StringComparison.Ordinal);
 
+    internal static bool IsNamed(ITypeSymbol? type, string name) => type?.OriginalDefinition.ToDisplayString().Split('<')[0] == name;
+
+    internal static IEnumerable<INamedTypeSymbol> Bases(INamedTypeSymbol type)
+    {
+        for (var current = type; current != null; current = current.BaseType)
+        {
+            yield return current;
+        }
+    }
+
     private sealed class Walker(SemanticModel model, Part part, CancellationToken token, IReadOnlySet<string>? external)
     {
         // Compiler patterns can call these on an instance without an expression that names them.
@@ -1446,7 +1456,6 @@ internal sealed class Reachability
         // Code of a project outside the repository has source locations, but no index, so calls into it would lead nowhere.
         private bool InSource(ISymbol symbol) => symbol.OriginalDefinition.Locations.Any(location => location.IsInSource) &&
             external?.Contains(symbol.OriginalDefinition.ContainingAssembly?.Name ?? "") != true;
-        private static bool IsNamed(ITypeSymbol? type, string name) => type?.OriginalDefinition.ToDisplayString().Split('<')[0] == name;
 
         internal void Run()
         {
@@ -1699,7 +1708,7 @@ internal sealed class Reachability
                 initializers.Unknown ??= "an application started by the test";
             }
 
-            if (ConfiguresEntity(type))
+            if (EntityFrameworkCore.ConfiguresEntity(type))
             {
                 part.ModelConfigurations.Add(key);
                 // Base types from a compiled reference have no other link, and Entity Framework runs their code too. A base class can
@@ -1709,10 +1718,10 @@ internal sealed class Reachability
                     part.ModelConfigurationBases.Add(TypeKey(current));
                 }
 
-                part.ModelConfigurationBases.UnionWith(type.AllInterfaces.Where(ConfiguresEntity).Select(TypeKey));
+                part.ModelConfigurationBases.UnionWith(type.AllInterfaces.Where(EntityFrameworkCore.ConfiguresEntity).Select(TypeKey));
             }
 
-            if (IsMigration(type))
+            if (EntityFrameworkCore.IsMigration(type))
             {
                 // Base types from a compiled reference have no other link.
                 (part.Migrations ?? throw new InvalidOperationException("A part of the index lists its migrations.")).UnionWith(Bases(type).Select(TypeKey));
@@ -1727,9 +1736,6 @@ internal sealed class Reachability
             {
                 AddMvcType(type, key);
             }
-
-            static bool ConfiguresEntity(INamedTypeSymbol type) =>
-                type.AllInterfaces.Any(contract => IsNamed(contract, "Microsoft.EntityFrameworkCore.IEntityTypeConfiguration"));
 
             foreach (var constructor in type.InstanceConstructors)
             {
@@ -1870,11 +1876,6 @@ internal sealed class Reachability
                 type.AllInterfaces.Any(contract => IsNamed(contract, "Microsoft.AspNetCore.Components.IComponent") ||
                     IsNamed(contract, "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelper") || IsNamed(contract, "Microsoft.AspNetCore.Razor.TagHelpers.ITagHelperComponent"));
         }
-
-        // Entity Framework creates these when it runs or lists migrations. A compiled library can derive from an abstract one.
-        private static bool IsMigration(INamedTypeSymbol type) => type.TypeKind == TypeKind.Class &&
-            Bases(type).Any(current => IsNamed(current, "Microsoft.EntityFrameworkCore.Migrations.Migration") ||
-                IsNamed(current, "Microsoft.EntityFrameworkCore.Infrastructure.ModelSnapshot"));
 
         // Code of its own can make MVC find any type, or add controllers and actions to what it found.
         private static bool ExtendsMvc(INamedTypeSymbol type) =>
@@ -3892,14 +3893,6 @@ internal sealed class Reachability
                 type.ContainingNamespace?.ToDisplayString() == "System.Reflection" && !IsNamed(type, "System.Reflection.MethodInvoker") &&
                 !IsNamed(type, "System.Reflection.ConstructorInvoker"));
 
-        private static IEnumerable<INamedTypeSymbol> Bases(INamedTypeSymbol type)
-        {
-            for (var current = type; current != null; current = current.BaseType)
-            {
-                yield return current;
-            }
-        }
-
         // Runs a member that reflection found.
         private static bool InvokesMembers(ISymbol symbol) => symbol is IMethodSymbol { ContainingType: { } type } method &&
             (method.Name == "Invoke" && (IsNamed(type, "System.Reflection.MethodBase") || IsNamed(type, "System.Reflection.MethodInfo") ||
@@ -4026,7 +4019,7 @@ internal sealed class Reachability
             var type = symbol.ContainingType;
             var owner = type.OriginalDefinition.ToDisplayString().Split('<')[0];
             var name = symbol.Name;
-            if (owner == "Microsoft.EntityFrameworkCore.ModelBuilder" && name == "ApplyConfigurationsFromAssembly")
+            if (EntityFrameworkCore.AppliesConfigurations(owner, name))
             {
                 // Documented to create exactly the IEntityTypeConfiguration types.
                 if (NamedAssembly(FirstArgument(expression)) is { } assembly)
@@ -4048,20 +4041,10 @@ internal sealed class Reachability
                 return;
             }
 
-            var namesMigrations = owner == "Microsoft.EntityFrameworkCore.Infrastructure.RelationalDbContextOptionsBuilder" && name == "MigrationsAssembly" ||
-                owner is "Microsoft.EntityFrameworkCore.Migrations.IMigrationsAssembly" or "Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly" && name == "AddMigrations";
-            if (namesMigrations ||
-                // The others only read the history table of the database.
-                owner == "Microsoft.EntityFrameworkCore.RelationalDatabaseFacadeExtensions" && (name.Contains("Migrat", StringComparison.Ordinal) || name == "HasPendingModelChanges") &&
-                    name is not ("GetAppliedMigrations" or "GetAppliedMigrationsAsync") ||
-                owner is "Microsoft.EntityFrameworkCore.Migrations.IMigrator" or "Microsoft.EntityFrameworkCore.Migrations.IMigrationsAssembly" or
-                    "Microsoft.EntityFrameworkCore.Migrations.MigrationsAssemblyExtensions" or
-                    "Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator" or "Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly" or
-                    "Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder" or "Microsoft.EntityFrameworkCore.Migrations.Design.MigrationsScaffolder")
+            if (EntityFrameworkCore.UsesMigrations(owner, name))
             {
-                // Naming the assembly counts too, because a library can run its migrations on the context.
                 member.FindsMigrations ??= owner + "." + name;
-                if (!namesMigrations)
+                if (!EntityFrameworkCore.NamesMigrationsAssembly(owner, name))
                 {
                     return;
                 }
