@@ -37,6 +37,7 @@ public class ImpactReachabilityTests
                 public static void Migrate(this Infrastructure.DatabaseFacade database) { }
                 public static System.Threading.Tasks.Task MigrateAsync(this Infrastructure.DatabaseFacade database) => null!;
                 public static string[] GetAppliedMigrations(this Infrastructure.DatabaseFacade database) => [];
+                public static System.Threading.Tasks.Task<string[]> GetAppliedMigrationsAsync(this Infrastructure.DatabaseFacade database) => null!;
                 public static string[] GetMigrations(this Infrastructure.DatabaseFacade database) => [];
                 public static bool HasPendingModelChanges(this Infrastructure.DatabaseFacade database) => false;
                 public static void OpenConnection(this Infrastructure.DatabaseFacade database) { }
@@ -62,7 +63,20 @@ public class ImpactReachabilityTests
             public interface IMigrationsAssembly { System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations { get; } void AddMigrations(Assembly assembly); }
             public static class MigrationsAssemblyExtensions { public static string GetMigrationId(this IMigrationsAssembly assembly, string nameOrId) => nameOrId; }
         }
-        namespace Microsoft.EntityFrameworkCore.Migrations.Design { public interface IMigrationsScaffolder { object ScaffoldMigration(string migrationName, string? rootNamespace); } }
+        namespace Microsoft.EntityFrameworkCore.Migrations.Internal
+        {
+            public class Migrator : IMigrator { public virtual void Migrate(string? targetMigration = null) { } }
+            public class MigrationsAssembly : IMigrationsAssembly
+            {
+                public virtual System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations => null!;
+                public virtual void AddMigrations(Assembly assembly) { }
+            }
+        }
+        namespace Microsoft.EntityFrameworkCore.Migrations.Design
+        {
+            public interface IMigrationsScaffolder { object ScaffoldMigration(string migrationName, string? rootNamespace); }
+            public class MigrationsScaffolder : IMigrationsScaffolder { public virtual object ScaffoldMigration(string migrationName, string? rootNamespace) => null!; }
+        }
         namespace Microsoft.Extensions.DependencyInjection
         {
             public interface IServiceCollection { }
@@ -1071,7 +1085,11 @@ public class ImpactReachabilityTests
     [Arguments("service that lists", "Library.Use(((IMigrationsAssembly)null!).Migrations);", "runs")]
     [Arguments("service that finds one", "Library.Use(((IMigrationsAssembly)null!).GetMigrationId(\"Init\"));", "runs")]
     [Arguments("service that compares", "((Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder)null!).ScaffoldMigration(\"Next\", null);", "runs")]
+    [Arguments("class of the service", "((Microsoft.EntityFrameworkCore.Migrations.Internal.Migrator)null!).Migrate();", "runs")]
+    [Arguments("class of the service that lists", "Library.Use(((Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly)null!).Migrations);", "runs")]
+    [Arguments("class of the service that compares", "((Microsoft.EntityFrameworkCore.Migrations.Design.MigrationsScaffolder)null!).ScaffoldMigration(\"Next\", null);", "runs")]
     [Arguments("history of the database", "Library.Use(new DatabaseFacade().GetAppliedMigrations());", "unaffected")]
+    [Arguments("asynchronous history of the database", "new DatabaseFacade().GetAppliedMigrationsAsync();", "unaffected")]
     // A library can run them.
     [Arguments("named assembly", "Library.Use(new SqliteDbContextOptionsBuilder().MigrationsAssembly(\"Fixture\"));", "runs")]
     [Arguments("assembly of a type", "Library.Use(new SqliteDbContextOptionsBuilder().MigrationsAssembly(typeof(Tests).Assembly));", "runs")]
@@ -1101,12 +1119,14 @@ public class ImpactReachabilityTests
     }
 
     [Test]
-    [Arguments("typeof(Tests).Assembly", "unaffected")]
-    [Arguments("typeof(Library).Assembly", "unknown")]
-    [Arguments("System.Reflection.Assembly.LoadFrom(\"Package.dll\")", "unknown")]
-    public async Task Adding_The_Migrations_Of_An_Assembly_Ignores_Other_Edits_When_It_Is_Known(string assembly, string expected)
+    [Arguments("IMigrationsAssembly", "typeof(Tests).Assembly", "unaffected")]
+    [Arguments("IMigrationsAssembly", "typeof(Library).Assembly", "unknown")]
+    [Arguments("IMigrationsAssembly", "System.Reflection.Assembly.LoadFrom(\"Package.dll\")", "unknown")]
+    [Arguments("Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly", "typeof(Tests).Assembly", "unaffected")]
+    [Arguments("Microsoft.EntityFrameworkCore.Migrations.Internal.MigrationsAssembly", "typeof(Library).Assembly", "unknown")]
+    public async Task Adding_The_Migrations_Of_An_Assembly_Ignores_Other_Edits_When_It_Is_Known(string service, string assembly, string expected)
     {
-        var code = "class Tests { [Test] public void Check() => ((IMigrationsAssembly)null!).AddMigrations(" + assembly + "); } class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) ";
+        var code = "class Tests { [Test] public void Check() => ((" + service + ")null!).AddMigrations(" + assembly + "); } class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) ";
         await Assert.That(Outcome(Edit(code + "{ } }"))).StartsWith(expected);
         await Assert.That(Outcome(Edit(code + "=> App.Changed(); }"))).IsEqualTo("runs");
     }
