@@ -59,7 +59,8 @@ public class ImpactReachabilityTests
             public class MigrationBuilder { public void Sql(string sql) { } }
             public abstract class Migration { protected abstract void Up(MigrationBuilder migrationBuilder); protected virtual void Down(MigrationBuilder migrationBuilder) { } }
             public interface IMigrator { void Migrate(string? targetMigration = null); }
-            public interface IMigrationsAssembly { System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations { get; } }
+            public interface IMigrationsAssembly { System.Collections.Generic.IReadOnlyDictionary<string, TypeInfo> Migrations { get; } void AddMigrations(Assembly assembly); }
+            public static class MigrationsAssemblyExtensions { public static string GetMigrationId(this IMigrationsAssembly assembly, string nameOrId) => nameOrId; }
         }
         namespace Microsoft.EntityFrameworkCore.Migrations.Design { public interface IMigrationsScaffolder { object ScaffoldMigration(string migrationName, string? rootNamespace); } }
         namespace Microsoft.Extensions.DependencyInjection
@@ -116,8 +117,6 @@ public class ImpactReachabilityTests
             {
                 public static void AddLibrary(this Microsoft.Extensions.DependencyInjection.IServiceCollection services) { }
                 public static void Use(object value) { }
-                public static Assembly Open(string path) => null!;
-                public static T Create<T>(string path) => default!;
                 public static void Scan(Module module) { }
                 public static void ScanAll<T>(T[] values) { }
                 public static void ScanProvider(ICustomAttributeProvider provider) { }
@@ -1070,6 +1069,7 @@ public class ImpactReachabilityTests
     [Arguments("comparison with the model", "Library.Use(new DatabaseFacade().HasPendingModelChanges());", "runs")]
     [Arguments("service", "((IMigrator)null!).Migrate();", "runs")]
     [Arguments("service that lists", "Library.Use(((IMigrationsAssembly)null!).Migrations);", "runs")]
+    [Arguments("service that finds one", "Library.Use(((IMigrationsAssembly)null!).GetMigrationId(\"Init\"));", "runs")]
     [Arguments("service that compares", "((Microsoft.EntityFrameworkCore.Migrations.Design.IMigrationsScaffolder)null!).ScaffoldMigration(\"Next\", null);", "runs")]
     [Arguments("history of the database", "Library.Use(new DatabaseFacade().GetAppliedMigrations());", "unaffected")]
     // A library can run them.
@@ -1098,6 +1098,17 @@ public class ImpactReachabilityTests
     {
         await Assert.That(Outcome(Edit("class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) { } } " +
             "class Tests { const string Name = \"Fixture\"; [Test] public void Check() => new SqliteDbContextOptionsBuilder().MigrationsAssembly(" + assembly + "); }"))).StartsWith(expected);
+    }
+
+    [Test]
+    [Arguments("typeof(Tests).Assembly", "unaffected")]
+    [Arguments("typeof(Library).Assembly", "unknown")]
+    [Arguments("System.Reflection.Assembly.LoadFrom(\"Package.dll\")", "unknown")]
+    public async Task Adding_The_Migrations_Of_An_Assembly_Ignores_Other_Edits_When_It_Is_Known(string assembly, string expected)
+    {
+        var code = "class Tests { [Test] public void Check() => ((IMigrationsAssembly)null!).AddMigrations(" + assembly + "); } class Init : Migration { protected override void Up(MigrationBuilder migrationBuilder) ";
+        await Assert.That(Outcome(Edit(code + "{ } }"))).StartsWith(expected);
+        await Assert.That(Outcome(Edit(code + "=> App.Changed(); }"))).IsEqualTo("runs");
     }
 
     [Test]
@@ -3008,23 +3019,18 @@ public class ImpactReachabilityTests
     [Arguments("property", "builder.ApplyConfigurationsFromAssembly(Own); } static Assembly Own => typeof(CatalogContext).Assembly; void Unused() {")]
     [Arguments("parameter", "Apply(builder, typeof(CatalogContext).Assembly); } static void Apply(ModelBuilder builder, Assembly assembly) { builder.ApplyConfigurationsFromAssembly(assembly);")]
     [Arguments("executing assembly", "builder.ApplyConfigurationsFromAssembly(Assembly.GetExecutingAssembly());")]
-    [Arguments("type at run time of another object", "builder.ApplyConfigurationsFromAssembly(builder.GetType().Assembly);")]
-    [Arguments("type by its name", "builder.ApplyConfigurationsFromAssembly(Type.GetType(\"OrdersContext, Orders\")!.Assembly);")]
-    [Arguments("loaded assembly", "builder.ApplyConfigurationsFromAssembly(Assembly.LoadFrom(\"Orders.dll\"));")]
-    [Arguments("assembly from a library", "builder.ApplyConfigurationsFromAssembly(Library.Open(\"Orders\"));")]
-    [Arguments("type parameter of a method", "Apply<CatalogContext>(builder); } static void Apply<T>(ModelBuilder builder) { builder.ApplyConfigurationsFromAssembly(typeof(T).Assembly);")]
-    [Arguments("own type next to code that finds types", "Activator.CreateInstance(\"Orders\", \"OrdersContext\"); builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
-    [Arguments("own type before code that lists types", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly); Assembly.Load(\"Orders\").GetTypes();")]
+    [Arguments("type at run time", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
     [Arguments("module of a type", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Module.Assembly);")]
     [Arguments("choice", "builder.ApplyConfigurationsFromAssembly(builder == null ? typeof(string).Assembly : typeof(CatalogContext).Assembly);")]
+    [Arguments("type parameter of a method", "Apply<CatalogContext>(builder); } static void Apply<T>(ModelBuilder builder) { builder.ApplyConfigurationsFromAssembly(typeof(T).Assembly);")]
     [Arguments("array", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext[]).Assembly);")]
     [Arguments("pointer", "unsafe { builder.ApplyConfigurationsFromAssembly(typeof(int*).Assembly); }")]
     [Arguments("unresolved type", "builder.ApplyConfigurationsFromAssembly(typeof(Missing).Assembly);")]
     [Arguments("type of a library", "builder.ApplyConfigurationsFromAssembly(typeof(ModelBuilder).Assembly);")]
     [Arguments("method group", "Func<Assembly, Func<Type, bool>?, ModelBuilder> apply = builder.ApplyConfigurationsFromAssembly; apply(typeof(CatalogContext).Assembly, null);")]
-    [Arguments("both kinds of calls", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly); builder.ApplyConfigurationsFromAssembly(Assembly.GetExecutingAssembly());")]
-    [Arguments("both kinds of calls in a chain", "builder.ApplyConfigurationsFromAssembly(Assembly.GetExecutingAssembly()).ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly);")]
-    [Arguments("both kinds of calls, reversed", "builder.ApplyConfigurationsFromAssembly(Assembly.GetExecutingAssembly()); builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly);")]
+    [Arguments("both kinds of calls", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly); builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
+    [Arguments("both kinds of calls in a chain", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly).ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly);")]
+    [Arguments("both kinds of calls, reversed", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly); builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly);")]
     [Arguments("virtual property of a base context", "new Derived().Build(builder); } " +
         "abstract class Base { protected abstract Assembly Own { get; } public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(Own); } " +
         "class Derived : Base { protected override Assembly Own => typeof(Derived).Assembly; void Unused() { }")]
@@ -3036,73 +3042,12 @@ public class ImpactReachabilityTests
         await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds,CatalogTests.Builds").Because(form);
     }
 
-    [Test]
-    [Arguments("type at run time", "builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
-    [Arguments("type at run time, with this", "Action run = () => builder.ApplyConfigurationsFromAssembly(this.GetType().Assembly); run();")]
-    [Arguments("both with a named assembly", "builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly); builder.ApplyConfigurationsFromAssembly(GetType().Assembly);")]
-    public async Task A_Call_With_The_Assembly_Of_Its_Own_Type_Uses_The_Configurations_Next_To_That_Type(string form, string build)
-    {
-        await Assert.That(await SelectedByOrders(build, "Orders")).IsEqualTo("OrdersTests.Builds").Because(form);
-        await Assert.That(await SelectedByOrders(build)).IsEqualTo("OrdersTests.Builds").Because(form);
-    }
-
-    private const string SharedProject = "public abstract class SharedContext { public void Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(GetType().Assembly); } " +
-        "public class SharedConfiguration : IEntityTypeConfiguration<string> { public void Configure(string builder) { _ = 1; } } " +
-        "public class PluginAttribute(Type context) : Attribute { public Type Context => context; } " +
-        "public class Holder { public SharedContext Context { get; set; } = null!; }";
-
-    // The project, with a context that inherits Build.
-    private static string WithSharedContext(string code, string name) => code.Replace($"class {name}Context {{ public void Build(ModelBuilder builder) => " +
-        $"builder.ApplyConfigurationsFromAssembly(typeof({name}Context).Assembly); }}", $"class {name}Context : SharedContext {{ }}");
-
-    [Test]
-    [Arguments("Orders", "OrdersTests.Builds")]
-    [Arguments("Catalog", "CatalogTests.Builds")]
-    // No context is part of this assembly.
-    [Arguments("Shared", "")]
-    public async Task A_Shared_Base_Context_Uses_The_Configurations_Next_To_Each_Derived_Context(string changed, string expected)
-    {
-        ModelProject[] projects = [new("Shared", SharedProject), new("Orders", WithSharedContext(OrdersProject, "Orders"), "Shared"), new("Catalog", WithSharedContext(CatalogProject, "Catalog"), "Shared")];
-        await Assert.That(await Selected(projects, changed, projects.Single(project => project.Name == changed).Code.Replace("_ = 1;", ""))).IsEqualTo(expected);
-    }
-
-    [Test]
-    [Arguments("its own context", "new CatalogContext()", "OrdersTests.Builds")]
-    [Arguments("its own context from a library", "Library.Create<CatalogContext>(\"Catalog.dll\")", "OrdersTests.Builds")]
-    [Arguments("any context from a library", "Library.Create<SharedContext>(\"Orders.dll\")", "OrdersTests.Builds,CatalogTests.Builds")]
-    [Arguments("its own context and any context from a library", "new CatalogContext().Build(new()); Library.Create<SharedContext>(\"Orders.dll\")", "OrdersTests.Builds,CatalogTests.Builds")]
-    [Arguments("property that a library sets", "Library.Create<Holder>(\"Orders.dll\").Context", "OrdersTests.Builds,CatalogTests.Builds")]
-    [Arguments("context of a loaded assembly", "((SharedContext)Activator.CreateInstance(Assembly.LoadFrom(\"Orders.dll\").GetCustomAttribute<PluginAttribute>()!.Context)!)", "OrdersTests.Builds,CatalogTests.Builds")]
-    [Arguments("loaded context that the test compares", "((SharedContext)Activator.CreateInstance(Assembly.LoadFrom(\"Orders.dll\").GetCustomAttribute<PluginAttribute>()!.Context, typeof(SharedContext).Name)!)", "OrdersTests.Builds,CatalogTests.Builds")]
-    public async Task A_Shared_Base_Context_Uses_The_Configurations_Of_Each_Context_That_A_Library_Can_Supply(string scenario, string context, string expected)
-    {
-        foreach (var modifier in new[] { "abstract ", "" })
-        {
-            var orders = WithSharedContext(OrdersProject, "Orders");
-            ModelProject[] projects = [new("Shared", SharedProject.Replace("abstract ", modifier)), new("Orders", orders, "Shared"),
-                new("Catalog", WithSharedContext(CatalogProject, "Catalog").Replace("=> new CatalogContext().Build(new());", "{ " + context + ".Build(new()); }"), "Shared")];
-            await Assert.That(await Selected(projects, "Orders", orders.Replace("_ = 1;", ""))).IsEqualTo(expected).Because($"{scenario}, {modifier}base");
-        }
-    }
-
-    [Test]
-    [Arguments("Orders", "Stock")]
-    [Arguments("Stock", "Orders")]
-    public async Task An_Equally_Named_Abstract_Context_Does_Not_Hide_The_Other_One(string first, string second)
-    {
-        const string module = "class ModuleContext : SharedContext { } ";
-        const string shared = SharedProject + " public class ExtraContext : SharedContext { }";
-        var orders = "public " + module + WithSharedContext(OrdersProject, "Orders").Replace("=> new OrdersContext().Build(new());", "{ new ExtraContext().Build(new()); new ModuleContext().Build(new()); }");
-        var projects = new Dictionary<string, ModelProject> { ["Orders"] = new("Orders", orders, "Shared"), ["Stock"] = new("Stock", "public abstract " + module, "Shared") };
-        await Assert.That(await Selected([new("Shared", shared), projects[first], projects[second]], "Orders", orders.Replace("_ = 1;", ""))).IsEqualTo("OrdersTests.Builds");
-    }
-
     // The tests that an edit of a configuration of Orders selects, when the context of Catalog builds its model with the code.
-    private static Task<string> SelectedByOrders(string build, params string[] references) => Selected(
+    private static Task<string> SelectedByOrders(string build) => Selected(
         [
             new("Orders", OrdersProject),
             new("Catalog", CatalogProject.Replace("Build(ModelBuilder builder) => builder.ApplyConfigurationsFromAssembly(typeof(CatalogContext).Assembly);",
-                "Build(ModelBuilder builder) { " + build + " }") + " public class Box<T> { }", references)
+                "Build(ModelBuilder builder) { " + build + " }") + " public class Box<T> { }")
         ], "Orders", OrdersProject.Replace("_ = 1;", ""));
 
     [Test]
